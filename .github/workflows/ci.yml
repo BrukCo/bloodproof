@@ -1,0 +1,16 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run pytest -q
+      # The proof gate: the certified example must still check.
+      - run: uv run bloodproof check examples/ledger.blood --cert examples/ledger.cert.json --trust examples/ledger.pub.pem
+      # The teaching examples must keep being refused.
+      - run: "! uv run bloodproof prove examples/requires_gap.blood examples/traps.blood examples/termination.blood --no-replay"

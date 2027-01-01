@@ -1,0 +1,305 @@
+{
+  "format": "bloodproof-certificate/1",
+  "tool": "bloodproof 0.1.0",
+  "solver": "z3 5.5.0",
+  "hash": "sha512",
+  "defs": {
+    "ledger.fee": {
+      "file": "examples/ledger.blood",
+      "line": 6,
+      "verdict": "proved",
+      "contract": "sha512:1ab256cf75f1fb9ca24dc7a8948c935b367d507909e3439c717ee436765b2dcf6ebe8736473cfe06bee7244766c04879049c0f47f6b2f0abc4159ab00e3547fd",
+      "source": "sha512:4de06f5bac1ff85a793474d1c62457f482c27c8b82a9327ba63c451edb69eaae49462358cc0d1051f3aa9459ac39734dd9b16afc56ba25c9d1058134911f072f",
+      "callees": [],
+      "obligations": [
+        {
+          "kind": "overflow",
+          "line": 10,
+          "status": "proved",
+          "property": "`*` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 10,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "division_by_zero",
+          "line": 10,
+          "status": "proved",
+          "property": "divisor of `/` is not zero"
+        },
+        {
+          "kind": "overflow",
+          "line": 10,
+          "status": "proved",
+          "property": "`/` is not i64 MIN by -1"
+        },
+        {
+          "kind": "overflow",
+          "line": 8,
+          "status": "proved",
+          "property": "`*` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 8,
+          "status": "proved",
+          "property": "`*` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 8,
+          "status": "proved",
+          "property": "`*` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 8,
+          "status": "proved",
+          "property": "`*` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 8,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "postcondition",
+          "line": 8,
+          "status": "proved",
+          "property": "ensures { r => r >= 0 && r <= amount && r * 10000 >= amount * 25 && r * 10000 < amount * 25 + 10000 }"
+        }
+      ]
+    },
+    "ledger.charge": {
+      "file": "examples/ledger.blood",
+      "line": 14,
+      "verdict": "proved",
+      "contract": "sha512:bc1628f939882c6d590c9406f6f73db84f5291fafff20a60f3a7c605205d82aa6e9f603f62b99aee83200d483a4a72d0e905e579f995d3640440797f214953b2",
+      "source": "sha512:4fc1571060040e4ab57e874c919c1e5b926fdfdfb272e2ae7132cbd052d934235821ded5409f83d8d92c2c0de8d5d2f21716bf0bab0fd65463ddaf9f20a766cf",
+      "callees": [
+        "ledger.fee"
+      ],
+      "obligations": [
+        {
+          "kind": "precondition",
+          "line": 18,
+          "status": "proved",
+          "property": "`ledger.fee` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 18,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "precondition",
+          "line": 16,
+          "status": "proved",
+          "property": "`ledger.fee` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 16,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "postcondition",
+          "line": 16,
+          "status": "proved",
+          "property": "ensures { r => r == amount + fee(amount) }"
+        }
+      ]
+    },
+    "ledger.debit": {
+      "file": "examples/ledger.blood",
+      "line": 22,
+      "verdict": "proved",
+      "contract": "sha512:77dc68982e2f38343fab0e083207c05bf55f8c4eafc68b6d9fe5ef84366cc544b3234a3f1d98b4274ce8b0a51e1bd3faf6b07f66cd6f2ef5678ac670c49eff47",
+      "source": "sha512:0f479a33115c972b506e1033828294e2bfdefdef90d4a4aff027a78e8e6c579a34f9cad5c146bc2870eade1207c2527cfaa0a6c2afa3145789e2edeb552f0434",
+      "callees": [
+        "ledger.charge"
+      ],
+      "obligations": [
+        {
+          "kind": "precondition",
+          "line": 23,
+          "status": "proved",
+          "property": "`ledger.charge` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "precondition",
+          "line": 26,
+          "status": "proved",
+          "property": "`ledger.charge` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 26,
+          "status": "proved",
+          "property": "`-` stays within i64"
+        },
+        {
+          "kind": "precondition",
+          "line": 24,
+          "status": "proved",
+          "property": "`ledger.charge` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 24,
+          "status": "proved",
+          "property": "`-` stays within i64"
+        },
+        {
+          "kind": "postcondition",
+          "line": 24,
+          "status": "proved",
+          "property": "ensures { r => r >= 0 && r == balance - charge(amount) }"
+        }
+      ]
+    },
+    "ledger.credit": {
+      "file": "examples/ledger.blood",
+      "line": 30,
+      "verdict": "proved",
+      "contract": "sha512:5b576083b9bbd1063dba8f7d8b80c3c28d702699a38ecdcd5c89772d288da44ac2a2d8f004684daace6a63256d320612f949cd11ed6b752359a3c17ae2fe8bbf",
+      "source": "sha512:957c4c13c9ae61824f1126e4a95cf439214dd4baeb3edb082efc56037b82a4335319861fa7aeba5582a4dad041165286ccf7161e55934e919439fbe81fe54802",
+      "callees": [],
+      "obligations": [
+        {
+          "kind": "overflow",
+          "line": 34,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "overflow",
+          "line": 32,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "postcondition",
+          "line": 32,
+          "status": "proved",
+          "property": "ensures { r => r == balance + amount }"
+        }
+      ]
+    },
+    "ledger.conserved": {
+      "file": "examples/ledger.blood",
+      "line": 38,
+      "verdict": "proved",
+      "contract": "sha512:87224e31101937a163b113dfbc5e23a4685652592332b86dd85e0b33c713a9eb708b091658453b6c3263c25571fd5d36d846b6693516f2f37b750bf44604edcd",
+      "source": "sha512:f23bf425f1a6011e69cea82e3a99f395d53a2714a8d126a603d0063aaf5b5c4508ad66858d6fc8bef54dc4603adbbac85a0e2a6408e088ec60f95450d55e9126",
+      "callees": [
+        "ledger.charge",
+        "ledger.credit",
+        "ledger.debit",
+        "ledger.fee"
+      ],
+      "obligations": [
+        {
+          "kind": "precondition",
+          "line": 39,
+          "status": "proved",
+          "property": "`ledger.charge` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "precondition",
+          "line": 42,
+          "status": "proved",
+          "property": "`ledger.debit` requires balance >= 0 && amount >= 0 && amount <= 1000000000000 && balance >= charge(amount)"
+        },
+        {
+          "kind": "overflow",
+          "line": 42,
+          "status": "proved",
+          "property": "`-` stays within i64"
+        },
+        {
+          "kind": "precondition",
+          "line": 42,
+          "status": "proved",
+          "property": "`ledger.credit` requires balance >= 0 && balance <= 4000000000000000000 && amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 42,
+          "status": "proved",
+          "property": "`-` stays within i64"
+        },
+        {
+          "kind": "precondition",
+          "line": 42,
+          "status": "proved",
+          "property": "`ledger.fee` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "overflow",
+          "line": 42,
+          "status": "proved",
+          "property": "`+` stays within i64"
+        },
+        {
+          "kind": "postcondition",
+          "line": 40,
+          "status": "proved",
+          "property": "ensures { r => r }"
+        }
+      ]
+    },
+    "ledger.try_debit": {
+      "file": "examples/ledger.blood",
+      "line": 47,
+      "verdict": "proved",
+      "contract": "sha512:490c12f832c5137905b280badf14fe06cd0c6a399c3ba6a336d88828ddf0792158b9bac9dd7774b2bc8e3ecb63ea6df13566a6c0d466e8074ed540edd326aa27",
+      "source": "sha512:03a9e86d3e9e59c0392e66d27a93b31984e132953df8512f01bf799426c991125bdc632ae7cae25f340a9d23d4c0352a441ca2f64e6f52f8c143b384bbfd09f4",
+      "callees": [
+        "ledger.charge",
+        "ledger.debit"
+      ],
+      "obligations": [
+        {
+          "kind": "precondition",
+          "line": 51,
+          "status": "proved",
+          "property": "`ledger.charge` requires amount >= 0 && amount <= 1000000000000"
+        },
+        {
+          "kind": "precondition",
+          "line": 54,
+          "status": "proved",
+          "property": "`ledger.debit` requires balance >= 0 && amount >= 0 && amount <= 1000000000000 && balance >= charge(amount)"
+        },
+        {
+          "kind": "postcondition",
+          "line": 49,
+          "status": "proved",
+          "property": "ensures { r => r >= 0 && r <= balance }"
+        }
+      ]
+    },
+    "ledger.main": {
+      "file": "examples/ledger.blood",
+      "line": 58,
+      "verdict": "trusted",
+      "contract": "sha512:89b6bb1d606a31d7663bf4d486b08e97289baf04f3b9294476fdb2a7ba6fcfff4fb788b872e3e3a0c36907979a8edab9e296f1fcea1e8729c306c45295475d69",
+      "source": "sha512:170dc23a396db25f8664fd6eb6f90a18da49379b1efedd679e3ed5108360d31199b3f6903d450dd7b2ff81183933bf4ac485fb7fca8a48d05606c2e6b1fedf7a",
+      "callees": [],
+      "trusted_reason": "I/O shell: prints one worked payment, no arithmetic of its own"
+    }
+  },
+  "signature": {
+    "alg": "ML-DSA-65",
+    "context": "bloodproof-certificate/1",
+    "key_id": "sha512:7bffaa30ab3e77c1ea1ede34198ab919d1f9806e7be1588533e67b65a455db2115ff5f8768cb0d5398f4beab68457bafece363c32f2aab15d51b0f3cdbfc0696",
+    "value": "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"
+  }
+}

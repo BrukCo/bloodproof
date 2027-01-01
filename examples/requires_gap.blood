@@ -1,0 +1,48 @@
+// F-LANG-06 from blood-security-lab, under BloodProof.
+//
+// Blood proves a `requires` at build time only when an argument is a
+// literal. Otherwise it builds the program and traps at runtime
+// (`requires_violation`, exit 101). BloodProof proves every call site for
+// every input, so `risky` is refused before it is built.
+namespace gap
+
+/// Half of a positive number.
+fn half(x: u64) -> u64 requires x > 0 ensures { r => r < x } { x / 2 }
+
+/// Returns 0 at runtime, but its contract promises nothing about the result.
+/// proof: decreases n
+fn zero(n: u64) -> u64 {
+    if n == 0 { 0u64 } else { zero(n - 1) }
+}
+
+/// Blood builds this and traps at runtime. BloodProof refuses it.
+fn risky() -> u64 { half(zero(5u64)) }
+
+/// The checked variant: handle zero, then call.
+fn safe_half(n: u64) -> u64 {
+    let z: u64 = zero(n)
+    if z == 0 { 0u64 } else { half(z) }
+}
+
+/// Returns 1, but its contract promises nothing about the result.
+fn one() -> u64 { 1u64 }
+
+/// Safe at runtime, still refused: a proof sees only `one`'s contract, not
+/// its body. Add `ensures { r => r == 1 }` to `one` and this is proved.
+fn halve_one() -> u64 { half(one()) }
+
+/// proof: trusted I/O shell: prints safe_half, then calls risky to show the runtime trap
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("safe_half(5)=")?
+        std.sys.Stdio.write_out(std.text.show(safe_half(5u64)))?
+        std.sys.Stdio.write_out("\nhalve_one()=")?
+        std.sys.Stdio.write_out(std.text.show(halve_one()))?
+        std.sys.Stdio.write_out("\nrisky()=")?
+        std.sys.Stdio.write_out(std.text.show(risky()))?
+        std.sys.Stdio.write_out("\n")?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}

@@ -1,0 +1,56 @@
+// The runtime traps and silent wraps from blood-security-lab (F-LANG-02),
+// each next to a version that BloodProof proves.
+namespace traps
+
+/// P1a: `x + 1` overflows at u64 MAX and traps.
+fn next(x: u64) -> u64 { x + 1 }
+
+/// Fixed: the contract rules the overflow out, and every caller must prove it.
+fn next_checked(x: u64) -> u64 requires x < std.u64.MAX ensures { r => r > x } { x + 1 }
+
+/// P1b: a negative i64 converts to a huge u64, with no trap.
+fn length(n: i64) -> u64 { n.to_u64() }
+
+/// Fixed: clamp first.
+fn length_clamped(n: i64) -> u64 ensures { r => r <= 9223372036854775807 } {
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+/// Division by zero traps.
+fn average(total: u64, count: u64) -> u64 { total / count }
+
+/// Fixed.
+fn average_checked(total: u64, count: u64) -> u64 requires count > 0 ensures { r => r <= total } {
+    total / count
+}
+
+/// A non-zero divisor is not enough: i64 MIN / -1 overflows and traps.
+fn ratio(a: i64, b: i64) -> i64 requires b != 0 { a / b }
+
+/// Fixed.
+fn ratio_checked(a: i64, b: i64) -> i64 requires b != 0 && (a != std.i64.MIN || b != -1) { a / b }
+
+/// P1c: wrapping is an explicit opt-out. Nothing here can trap, so it is proved.
+@overflow(wrap)
+fn mix(h: u64, b: u64) -> u64 { h * 31u64 + b }
+
+/// proof: trusted I/O shell: prints the fixed versions
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.text.show(next_checked(41u64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(length_clamped(-5i64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(average_checked(10u64, 3u64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(ratio_checked(-7i64, 2i64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(mix(std.u64.MAX, 2u64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(length(-1i64)))?
+        std.sys.Stdio.write_out("\n")?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}

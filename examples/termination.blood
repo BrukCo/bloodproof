@@ -1,0 +1,41 @@
+// Recursion must end. Without a `decreases` measure, a function could
+// "prove" any `ensures` by calling itself forever.
+namespace term
+
+/// proof: decreases n
+fn countdown(n: u64) -> u64 ensures { r => r == 0 } {
+    if n == 0 { 0u64 } else { countdown(n - 1) }
+}
+
+/// 0 + 1 + ... + n
+/// proof: decreases n
+fn sum_to(n: u64) -> u64 requires n <= 1000000 ensures { r => r * 2 == n * (n + 1) } {
+    if n == 0 { 0u64 } else { n + sum_to(n - 1) }
+}
+
+/// No measure: this would "prove" r == 42 by never returning.
+fn spin(n: u64) -> u64 ensures { r => r == 42 } { spin(n) }
+
+/// A measure that does not go down.
+/// proof: decreases n
+fn stuck(n: u64) -> u64 { if n == 0 { 0u64 } else { stuck(n) } }
+
+/// Mutual recursion: each function carries a measure.
+/// proof: decreases n
+fn is_even(n: u64) -> bool { if n == 0 { true } else { is_odd(n - 1) } }
+
+/// proof: decreases n
+fn is_odd(n: u64) -> bool { if n == 0 { false } else { is_even(n - 1) } }
+
+/// proof: trusted I/O shell: prints the terminating functions only
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.text.show(countdown(3u64)))?
+        std.sys.Stdio.write_out(" ")?
+        std.sys.Stdio.write_out(std.text.show(sum_to(10u64)))?
+        std.sys.Stdio.write_out(if is_even(10u64) { " even\n" } else { " odd\n" })?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}

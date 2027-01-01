@@ -1,0 +1,71 @@
+// BloodProof example: a payments ledger in which every definition carries
+// its proof. Amounts are in pence. Run `bloodproof prove examples/ledger.blood`.
+namespace ledger
+
+/// Fee of 25 basis points, rounded up.
+fn fee(amount: i64) -> i64
+    requires amount >= 0 && amount <= 1000000000000
+    ensures { r => r >= 0 && r <= amount && r * 10000 >= amount * 25 && r * 10000 < amount * 25 + 10000 }
+{
+    (amount * 25 + 9999) / 10000
+}
+
+/// What the payer is charged: the amount plus its fee.
+fn charge(amount: i64) -> i64
+    requires amount >= 0 && amount <= 1000000000000
+    ensures { r => r == amount + fee(amount) }
+{
+    amount + fee(amount)
+}
+
+/// The payer's balance after paying. It can never go negative.
+fn debit(balance: i64, amount: i64) -> i64
+    requires balance >= 0 && amount >= 0 && amount <= 1000000000000 && balance >= charge(amount)
+    ensures { r => r >= 0 && r == balance - charge(amount) }
+{
+    balance - charge(amount)
+}
+
+/// The payee's balance after being paid: it receives the amount, not the fee.
+fn credit(balance: i64, amount: i64) -> i64
+    requires balance >= 0 && balance <= 4000000000000000000 && amount >= 0 && amount <= 1000000000000
+    ensures { r => r == balance + amount }
+{
+    balance + amount
+}
+
+/// Money is conserved: what the payer loses is what the payee gains plus the fee.
+fn conserved(src: i64, dst: i64, amount: i64) -> bool
+    requires src >= 0 && dst >= 0 && dst <= 4000000000000000000 && amount >= 0 && amount <= 1000000000000 && src >= charge(amount)
+    ensures { r => r }
+{
+    src - debit(src, amount) == credit(dst, amount) - dst + fee(amount)
+}
+
+/// The checked entry point: refuses a payment the payer cannot afford
+/// instead of trapping on `debit`'s precondition.
+fn try_debit(balance: i64, amount: i64) -> i64
+    requires balance >= 0 && amount >= 0 && amount <= 1000000000000
+    ensures { r => r >= 0 && r <= balance }
+{
+    if balance < charge(amount) {
+        return balance
+    }
+    debit(balance, amount)
+}
+
+/// proof: trusted I/O shell: prints one worked payment, no arithmetic of its own
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("payer=")?
+        std.sys.Stdio.write_out(std.text.show(try_debit(500000i64, 100000i64)))?
+        std.sys.Stdio.write_out(" payee=")?
+        std.sys.Stdio.write_out(std.text.show(credit(0i64, 100000i64)))?
+        std.sys.Stdio.write_out(" fee=")?
+        std.sys.Stdio.write_out(std.text.show(fee(100000i64)))?
+        std.sys.Stdio.write_out(if conserved(500000i64, 0i64, 100000i64) { " conserved\n" } else { " LOST\n" })?
+        0u8
+    } catch {
+        _ => 1u8
+    }
+}
