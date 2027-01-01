@@ -4,8 +4,16 @@
 # compared with what Blood itself does at runtime.
 #
 # Uses the pinned, network-isolated image from blood-security-lab
-# (blood 0.0.28, SHA-256 pinned). Build it there first:
+# (every download SHA-256 pinned). Its default pin is blood 0.0.28:
 #   docker build -t blood-security-lab ../blood-security-lab/docker
+# For blood 0.0.30, the current release, build with its pins and select it:
+#   docker build -t blood-security-lab:0.0.30 \
+#     --build-arg BLOOD_VERSION=0.0.30 \
+#     --build-arg BLOOD_SHA256_ARM64=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 \
+#     --build-arg BLOOD_SHA256_X64=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab \
+#     --build-arg BLOOD_COMMIT=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 \
+#     ../blood-security-lab/docker
+#   BLOOD_IMAGE=blood-security-lab:0.0.30 scripts/blood-check.sh
 #
 # macOS Docker may refuse to mount ~/Documents, so the examples are staged
 # in /tmp first.

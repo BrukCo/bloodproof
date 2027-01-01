@@ -6,7 +6,7 @@ Every top-level Blood item is a definition, and every definition needs a proof, 
 
 ## Semantics
 
-BloodProof encodes Blood 0.0.28 semantics, checked against the compiler in blood-security-lab's pinned image:
+BloodProof encodes Blood 0.0.28 semantics (re-checked unchanged on 0.0.30), checked against the compiler in blood-security-lab's pinned image:
 
 | Construct | Blood | Encoding |
 |---|---|---|

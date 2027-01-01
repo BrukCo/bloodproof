@@ -204,7 +204,7 @@ def _abs(v):
 
 
 def tdiv(a, b, ty: str):
-    """Blood's division truncates toward zero (checked against blood 0.0.28)."""
+    """Blood's division truncates toward zero (checked against blood 0.0.28 and 0.0.30)."""
     if not is_signed(ty):
         return a / b
     q = _abs(a) / _abs(b)
