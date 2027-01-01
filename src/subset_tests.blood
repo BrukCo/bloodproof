@@ -34,7 +34,7 @@ test "match: a non-exhaustive match is refused, and a binder belongs to its own 
 }
 
 priv fn loop_source() -> str {
-    "namespace t\nfn triangle(n: u64) -> u64 requires n <= 1000 ensures { r => r * 2 == n * n + n } {\n    let total = 0u64\n    for i in 1..=n {\n        assert total * 2 + i == i * i\n        total += i\n    }\n    total\n}\nfn weak(n: u64) -> u64 requires n <= 1000 ensures { r => r == n } {\n    let total = 0u64\n    for i in 0..n { total += 1 }\n    total\n}\nfn broken(n: u64) -> u64 requires n <= 1000 {\n    let total = 0u64\n    for i in 0..n {\n        assert total <= 5\n        total += i\n    }\n    total\n}\nfn never() -> u64 ensures { r => r == 0 } {\n    let c = 0u64\n    for i in 5u64..3u64 {\n        assert c == 0\n        c += 1\n    }\n    c\n}\nfn to_max() -> u64 ensures { r => r == 6 } {\n    let c = 0u64\n    for i in 250u8..=255u8 {\n        assert c == i.to_u64() - 250\n        c += 1\n    }\n    c\n}\nfn counted(n: u64) -> u64 ensures { r => r == n } {\n    let k = n\n    let steps = 0u64\n    // proof: decreases k\n    while k > 0 {\n        assert steps + k == n\n        k -= 1\n        steps += 1\n    }\n    steps\n}\nfn spin(n: u64) -> u64 ensures { r => r == 0 } {\n    let k = n\n    while k > 0 { k -= 0 }\n    k\n}\nfn rising(n: u64) -> u64 requires n < 100 ensures { r => r == 100 } {\n    let k = n\n    // proof: decreases k\n    while k < 100 {\n        assert k <= 100\n        k += 1\n    }\n    k\n}\nfn early(n: u64) -> u64 ensures { r => r <= n } {\n    for i in 0..n {\n        if i == 3 { return i }\n    }\n    0u64\n}\n"
+    "namespace t\nfn triangle(n: u64) -> u64 requires n <= 1000 ensures { r => r * 2 == n * n + n } {\n    let total = 0u64\n    for i in 1..=n {\n        assert total * 2 + i == i * i\n        total += i\n    }\n    total\n}\nfn weak(n: u64) -> u64 requires n <= 1000 ensures { r => r == n } {\n    let total = 0u64\n    for i in 0..n { total += 1 }\n    total\n}\nfn broken(n: u64) -> u64 requires n >= 10 && n <= 1000 {\n    let total = 0u64\n    for i in 0..n {\n        assert total <= 5\n        total += i\n    }\n    total\n}\nfn never() -> u64 ensures { r => r == 0 } {\n    let c = 0u64\n    for i in 5u64..3u64 {\n        assert c == 0\n        c += 1\n    }\n    c\n}\nfn to_max() -> u64 ensures { r => r == 6 } {\n    let c = 0u64\n    for i in 250u8..=255u8 {\n        assert c == i.to_u64() - 250\n        c += 1\n    }\n    c\n}\nfn counted(n: u64) -> u64 ensures { r => r == n } {\n    let k = n\n    let steps = 0u64\n    // proof: decreases k\n    while k > 0 {\n        assert steps + k == n\n        k -= 1\n        steps += 1\n    }\n    steps\n}\nfn spin(n: u64) -> u64 ensures { r => r == 0 } {\n    let k = n\n    while k > 0 { k -= 0 }\n    k\n}\nfn rising(n: u64) -> u64 requires n < 100 ensures { r => r == 100 } {\n    let k = n\n    // proof: decreases k\n    while k < 100 {\n        assert k <= 100\n        k += 1\n    }\n    k\n}\nfn early(n: u64) -> u64 ensures { r => r <= n } {\n    for i in 0..n {\n        if i == 3 { return i }\n    }\n    0u64\n}\n"
 }
 
 test "for loops: the asserts that open the body are the invariant" {
@@ -86,8 +86,22 @@ test "a refuted invariant replays into a failed assert" {
         let r = pr.result("t.broken")
         let msg = ""
         for ob in r.obligations { if ob.status == "refuted" && msg.is_empty() { msg = replay(pr.p, r, ob) } }
+        // `n >= 10` makes every counterexample reach the pass where `total` passes 5,
+        // whichever model the solver picks.
         assert msg.starts_with("confirmed")
         assert msg.contains("assertion_failed")
+        // `weak` runs clean on every input, so its refutations are unreachable loop states.
+        let w = pr.result("t.weak")
+        let seen = 0u64
+        for ob in w.obligations {
+            if ob.status == "refuted" {
+                let m = replay(pr.p, w, ob)
+                assert m.starts_with("not reproduced")
+                assert m.contains("invariant")
+                seen += 1
+            }
+        }
+        assert seen > 0
     }
 }
 

@@ -116,7 +116,8 @@ The Rattle edition of proof-gap-lab used the same check: every refused theorem w
 
 - `src/soundness_tests.blood` runs every proved function from the examples on 3000 inputs each (a seeded SplitMix64 generator, biased to type boundaries). Each run must finish without a trap or a silent wrap, and satisfy its `ensures`, which the interpreter checks at runtime as Blood does.
 - `src/vcgen_tests.blood` and `src/subset_tests.blood` (`match`, loops, failures) hold one small program per rule, with a negative case beside each positive one. `src/frontend_tests.blood` covers agreement, disagreement and rejection by the compiler. `src/examples_tests.blood` and `src/cli_tests.blood` pin the verdicts of the examples, the certificate checks and every signing path.
-- `blood test` runs all of them; CI runs them on Ubuntu 26.04 with the distribution's Z3 and OpenSSL.
+- `blood test` runs all of them. CI runs `scripts/ci.sh` (tests, proof gate, refused examples, differential record, run receipt) on Ubuntu 26.04 with the distribution's Z3, OpenSSL and Clang. `scripts/ci-docker.sh` runs the same job locally in that container.
+- A test must not depend on which counterexample the solver returns: Z3 versions differ, and a model that one version picks can be unreachable on another. A test that replays a counterexample constrains the inputs (through `requires`) so that every model reaches the failure.
 - `scripts/blood-check.sh` confirms that every example is valid Blood and behaves as the model predicts, including the runtime trap in `requires_gap`.
 - `bloodproof differential fixtures/boundaries.blood` checks the interpreter, the oracle for replay and for the soundness tests, against what the real compiler builds, at each optimisation profile. See [the differential fixture](#model-against-compiler-the-differential-fixture).
 - `src/verifier_tests.blood` pins the model revision to the model's source, so a verdict's recorded revision names one model.

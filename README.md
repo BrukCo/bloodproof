@@ -64,6 +64,7 @@ BloodProof is written in Blood itself. **You need:**
 - **Blood 0.0.30.** `scripts/install-blood.sh` downloads it and checks the release's SHA-256 (Linux arm64/x86_64, macOS arm64).
 - **[Z3](https://github.com/Z3Prover/z3)**, the proof engine: `brew install z3` or `apt install z3`.
 - **OpenSSL 3.5 or newer**, for ML-DSA signatures and hashes: `brew install openssl` or `apt install openssl`.
+- **Clang**, Blood's backend, for `blood build`: on macOS, `xcode-select --install`; on Linux, `apt install clang lld`.
 
 ```bash
 git clone https://github.com/BrukCo/bloodproof.git
@@ -85,7 +86,9 @@ bin/bloodproof prove examples/control.blood       # ✅ match, loops with invari
 That's it. `prove` exits `0` when every claim has its proof, `1` when any is refused, and `2` on a usage error or a missing tool, so it drops straight into CI.
 
 > [!TIP]
-> BloodProof finds `z3` and `openssl` on your `PATH`. Point it elsewhere with `BLOODPROOF_Z3=/path/to/z3` or `BLOODPROOF_OPENSSL=/path/to/openssl` (macOS ships LibreSSL as `/usr/bin/openssl`, which has no ML-DSA).
+> BloodProof finds `z3` and `openssl` on your `PATH`. Point it elsewhere with `BLOODPROOF_Z3=/path/to/z3` or `BLOODPROOF_OPENSSL=/path/to/openssl`. macOS ships LibreSSL as `/usr/bin/openssl`, which has no ML-DSA, and Homebrew's OpenSSL is not on `PATH` by default. If `openssl version` doesn't say `OpenSSL 3.5` or newer, run `export BLOODPROOF_OPENSSL="$(brew --prefix openssl)/bin/openssl"`.
+
+**Check everything CI checks** with one command: `sh scripts/ci.sh`. It builds, runs the test suite, re-checks the signed example, confirms the teaching examples are still refused, and writes a differential record and a run receipt to `bin/evidence/`. It takes a few minutes. To run it on CI's exact toolchain (Ubuntu 26.04, its Z3 and Clang) from any machine with Docker, use `sh scripts/ci-docker.sh`.
 
 ### 🤖 With a coding agent
 
@@ -508,11 +511,12 @@ src/*_tests.blood verdicts, one test per rule (match, loops and failures include
 skills/           bloodproof/SKILL.md: how a coding agent should use BloodProof
 examples/         five example programs + a signed certificate and its public key
 fixtures/         boundaries.blood: the compiled differential fixture
-scripts/          install-blood.sh (pinned Blood toolchain), blood-check.sh (examples on the real compiler)
+scripts/          install-blood.sh (pinned Blood toolchain), ci.sh (everything CI checks),
+                  ci-docker.sh (ci.sh in CI's container), blood-check.sh (examples in blood-security-lab's image)
 docs/DESIGN.md    semantics, soundness argument, crypto choices, evidence layers, limits
 ```
 
-Run the tests with `blood test`.
+Run the tests with `blood test`, or everything CI checks with `sh scripts/ci.sh`. Blood caches passing tests; set `BLOOD_NO_VERDICT_CACHE=1` to re-run them all. Before you push a change to the prover, run `sh scripts/ci-docker.sh` too. Tests must hold for any counterexample the solver picks, and different Z3 versions pick different ones.
 
 ## 🙏 Background
 
