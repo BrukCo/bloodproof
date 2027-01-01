@@ -1,0 +1,301 @@
+// The front-end layer: does the Blood compiler read these files the way
+// BloodProof does?
+//
+// BloodProof has its own lexer and parser, so it could in principle prove
+// code that Blood refuses, or read a contract differently from the compiler
+// that enforces it. This layer asks the compiler itself, the Blood toolchain
+// that will build the code:
+//
+// * `blood --json check`: Blood accepts the files (names resolve, types
+//   check, `match` is exhaustive, every `fail` is declared). A verdict about
+//   code Blood refuses would be about a program that does not exist.
+// * `blood --json map --sig FILES`: the compiler's own reading of every
+//   signature. For each claimed definition BloodProof modelled, the tokens of
+//   its signature from `(` on (parameters, return type, `fails`, `requires`,
+//   `ensures`) must be the compiler's, token for token. And the two must see
+//   the same functions and refinement types.
+//
+// The files are checked in their own package when they all lie in one
+// package's `src` directory; otherwise in a temporary package holding copies
+// of exactly those files.
+//
+// The outcome is `agreed`, `disagreed`, `rejected`, or `not checked` (no
+// compiler, or `--no-compiler`). A disagreement or a rejection refuses the
+// run; `not checked` is allowed but recorded, and a receipt says so.
+namespace bloodproof
+
+pub struct FrontEnd {
+    /// agreed | disagreed | rejected | not checked
+    state: str
+    /// `blood --version`, when the compiler ran.
+    compiler: str
+    /// Where the files were checked: their package, or a staged copy.
+    where_: str
+    /// Why it was not checked, or the compiler's first diagnostic.
+    reason: str
+    /// Signatures compared token for token.
+    compared: u64
+    findings: Vec<str>
+}
+
+pub fn front_end_scope() -> str {
+    "Whether the Blood compiler accepts these source files, and reads every claimed signature and the set of definitions as the verifier does. It says nothing about what the compiler generates."
+}
+
+pub fn FrontEnd.ok(f: FrontEnd) -> bool { f.state == "agreed" || f.state == "not checked" }
+
+pub fn FrontEnd.claim(f: FrontEnd) -> str { f.state.clone() }
+
+pub fn front_not_checked(reason: str) -> FrontEnd {
+    FrontEnd { state: "not checked", compiler: "", where_: "", reason: reason.clone(), compared: 0u64, findings: Vec.new() }
+}
+
+pub fn FrontEnd.json(f: FrontEnd) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(f.claim()))
+    j.set("scope", jstr(front_end_scope()))
+    j.set("compiler", if f.compiler.is_empty() { Json.Null } else { jstr(f.compiler) })
+    j.set("where", if f.where_.is_empty() { Json.Null } else { jstr(f.where_) })
+    j.set("reason", if f.reason.is_empty() { Json.Null } else { jstr(f.reason) })
+    j.set("compared", jnum(f.compared))
+    j.set("findings", jstrs(f.findings))
+    j
+}
+
+/// One line for the text report.
+pub fn FrontEnd.summary(f: FrontEnd) -> str {
+    if f.state == "agreed" {
+        return "Compiler: agreed. ${f.compiler} accepts these files and reads all ${f.compared} claimed signature(s) as BloodProof does (${f.where_})."
+    }
+    if f.state == "not checked" { return "Compiler: not checked (${f.reason})." }
+    if f.state == "rejected" { return "Compiler: rejected. ${f.compiler} refuses these files (${f.where_}):\n  ${f.reason}" }
+    let out = "Compiler: disagreed. ${f.compiler} reads these files differently from BloodProof (${f.where_}):"
+    for s in f.findings { out.push("\n  - $s") }
+    out
+}
+
+// ---- reading the compiler's answers ------------------------------------------------
+
+/// A definition as `blood --json map --sig` lists it.
+pub struct CompilerSig {
+    name: str
+    /// fn | struct | enum | refined | ...
+    kind: str
+    sig: str
+}
+
+/// Every definition `blood --json map --names --all` lists, with its signature
+/// when `blood --json map --sig` gave one (it gives them for `pub` items only;
+/// `show_sig` fetches the others).
+pub fn parse_compiler_defs(names_text: str, sigs_text: str) -> Vec<CompilerSig> fails { ToolError } {
+    let names = parse_json(names_text) catch { _ => fail ToolError { message: "`blood map --names` did not print JSON" } }
+    let sigs = parse_json(sigs_text) catch { _ => fail ToolError { message: "`blood map --sig` did not print JSON" } }
+    let by_name: Map<str, str> = Map.new()
+    if sigs.get("sigs") is .Some(.Arr { items }) {
+        for e in items { by_name.insert(e.field_str("name"), e.field_str("sig")) }
+    }
+    let out: Vec<CompilerSig> = Vec.new()
+    let .Arr { items } = names else { fail ToolError { message: "`blood map --names` printed no list" } }
+    for e in items {
+        let name = e.field_str("name")
+        let sig = if by_name.contains(name) { by_name.get(name) catch { _ => "" } } else { "" }
+        out.push(CompilerSig { name, kind: e.field_str("kind"), sig })
+    }
+    out
+}
+
+/// The definitions whose signatures `compare_front` needs but the map did not give.
+pub fn missing_sigs(p: Program, results: [DefResult], defs: [CompilerSig]) -> Vec<u64> {
+    let at: Map<str, u64> = Map.new()
+    for k in 0..defs.len() { at.insert(defs[k].name.clone(), k) }
+    let out: Vec<u64> = Vec.new()
+    for r in results {
+        let d = p.defs[r.di]
+        if !is_compared(d, r) || !at.contains(d.qualname) { continue }
+        let k = at.get(d.qualname) catch { _ => continue }
+        if defs[k].sig.is_empty() { out.push(k) }
+    }
+    out
+}
+
+/// Is this definition's signature compared? Only what a verdict rests on: a
+/// claimed function or refinement type whose signature BloodProof modelled.
+priv fn is_compared(d: Def, r: DefResult) -> bool {
+    if r.claimed.is_empty() { return false }
+    if d.kind == "type" { return true }
+    d.kind == "fn" && d.unsupported_signature.is_none()
+}
+
+/// `(ok, first diagnostic)` from `blood --json check`.
+pub fn parse_check(text: str) -> (bool, str) {
+    let j = parse_json(text) catch { _ => return (false, "`blood check` did not print JSON") }
+    let ok = if j.get("ok") is .Some(.Bool { v }) { v } else { false }
+    let first = if j.get("diagnostics") is .Some(.Arr { items }) {
+        if items.is_empty() { "" } else if items[0] is .Str { v } { v.lines()[0].clone() } else { "" }
+    } else { "" }
+    (ok, if !ok && first.is_empty() { "the compiler refused them without a diagnostic" } else { first })
+}
+
+// ---- comparing ----------------------------------------------------------------------
+
+/// The tokens from the first `open` on (skipping comments), as texts.
+priv fn tokens_from(tokens: [Token], open: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let started = false
+    for t in tokens {
+        if t.kind == Kind.Doc || t.kind == Kind.Eof { continue }
+        if !started && t.text == open { started = true }
+        if started { out.push(t.text.clone()) }
+    }
+    out
+}
+
+/// Where the two token lists first differ, shown as a short excerpt of each.
+priv fn first_difference(ours: [str], theirs: [str]) -> str {
+    let n = std.num.min(ours.len(), theirs.len())
+    let k = loop (i: u64 = 0) {
+        if i >= n || ours[i] != theirs[i] { break i }
+        continue(i + 1)
+    }
+    let lo = if k > 3 { k - 3 } else { 0u64 }
+    let a: Vec<str> = Vec.new()
+    for i in lo..std.num.min(k + 4, ours.len()) { a.push(ours[i].clone()) }
+    let b: Vec<str> = Vec.new()
+    for i in lo..std.num.min(k + 4, theirs.len()) { b.push(theirs[i].clone()) }
+    let a = std.text.join(a, " ")
+    let b = std.text.join(b, " ")
+    "BloodProof reads `…$a…`, the compiler `…$b…`"
+}
+
+/// Everything on which BloodProof and the compiler's signature map disagree.
+pub fn compare_front(p: Program, results: [DefResult], sigs: [CompilerSig]) -> (u64, Vec<str>) {
+    let theirs: Map<str, u64> = Map.new()
+    for k in 0..sigs.len() { theirs.insert(sigs[k].name.clone(), k) }
+    let findings: Vec<str> = Vec.new()
+    let compared = 0u64
+    for r in results {
+        let d = p.defs[r.di]
+        let kind = if d.kind == "fn" { "fn" } else if d.kind == "type" { "refined" } else { "" }
+        if kind.is_empty() { continue }
+        if !theirs.contains(d.qualname) {
+            findings.push("BloodProof reads `${d.qualname}` (${d.file}:${d.line}), which the compiler does not list")
+            continue
+        }
+        let s = sigs[theirs.get(d.qualname) catch { _ => 0u64 }]
+        if s.kind != kind {
+            findings.push("`${d.qualname}` is a `$kind` to BloodProof, a `${s.kind}` to the compiler")
+            continue
+        }
+        if !is_compared(d, r) { continue }
+        if s.sig.is_empty() {
+            findings.push("the compiler gave no signature for `${d.qualname}`")
+            continue
+        }
+        let open = if kind == "fn" { "(" } else { "=" }
+        let sig_tokens = lex(s.sig) catch {
+            LexError { message, .. } => {
+                findings.push("the compiler's signature of `${d.qualname}` does not lex: $message")
+                continue
+            }
+        }
+        let a = tokens_from(d.contract_tokens, open)
+        let b = tokens_from(sig_tokens, open)
+        compared = compared + 1
+        if a != b { findings.push("the signature of `${d.qualname}` differs: ${first_difference(a, b)}") }
+    }
+    for s in sigs {
+        if s.kind != "fn" && s.kind != "refined" { continue }
+        if !p.index.contains(s.name) { findings.push("the compiler lists `${s.name}`, which BloodProof did not read") }
+    }
+    (compared, findings)
+}
+
+// ---- running the compiler -----------------------------------------------------------
+
+/// The package directory (`""` for the current one) and its `src` directory,
+/// when every file lies inside the same package's `src`.
+pub fn enclosing_package(files: [str]) -> Option<(str, str)> needs { std.sys.Fs } {
+    let found: Option<(str, str)> = .None
+    for f in files {
+        let path = std.path.normalize(f)
+        let dir = std.path.parent(path) catch { _ => return .None }
+        let here = loop (d: str = dir) {
+            let manifest = if d.is_empty() { "package.blood" } else { std.path.join(d, "package.blood") }
+            if std.sys.Fs.exists(manifest) catch { _ => false } {
+                let text = std.sys.Fs.read_text(manifest) catch { _ => return .None }
+                let src = std.path.normalize(if d.is_empty() { package_src_dir(text) } else { std.path.join(d, package_src_dir(text)) })
+                break (d.clone(), src)
+            }
+            if d.is_empty() || d == "/" || d == "." { return .None }
+            continue(std.path.parent(d) catch { _ => return .None })
+        }
+        if !path.starts_with("${here.1}/") { return .None }
+        if found is .Some(prev) { if prev.0 != here.0 { return .None } }
+        found = .Some(here)
+    }
+    found
+}
+
+priv fn strip_dir(dir: str, path: str) -> str {
+    let p = std.path.normalize(path)
+    if dir.is_empty() { p } else { p[dir.len() + 1..p.len()].clone() }
+}
+
+/// Ask the compiler. Never fails: a compiler that cannot be run is `not checked`.
+pub fn front_end(files: [str], p: Program, results: [DefResult]) -> FrontEnd needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let compiler = blood_version() catch { ToolError { message } => return front_not_checked(message) }
+    let scratch: Option<Scratch> = .None
+    let staged = try {
+        let (dir, rel, where_) = if enclosing_package(files) is .Some(pkg) {
+            let rel: Vec<str> = Vec.new()
+            for f in files { rel.push(strip_dir(pkg.0, f)) }
+            (pkg.0.clone(), rel, "in package ${if pkg.0.is_empty() { "." } else { pkg.0 }}")
+        } else {
+            let s = Scratch.open()?
+            scratch = .Some(s.clone())
+            let dir = std.path.join(s.dir, "pkg")
+            let src = std.path.join(dir, "src")
+            std.sys.Fs.make_dir_all(src) catch { _ => fail ToolError { message: "cannot create $src" } }
+            write_file(std.path.join(dir, "package.blood"), "Package {\n    name: \"bpfront\"\n    src: \"src\"\n}\n")?
+            let rel: Vec<str> = Vec.new()
+            for k in 0..files.len() {
+                let text = std.sys.Fs.read_text(files[k]) catch { _ => fail ToolError { message: "${files[k]}: cannot read the file" } }
+                let base = std.path.file_name(files[k]) catch { _ => "file.blood" }
+                let name = "src/f${k}_$base"
+                write_file(std.path.join(dir, name), text)?
+                rel.push(name)
+            }
+            (dir, rel, "in a staged copy of the given files")
+        }
+        let check = run_tool_in(dir, blood_program(), ["--json", "check"], blood_hint())?
+        let (ok, first) = parse_check(check.stdout)
+        if !ok { return_front(scratch, FrontEnd { state: "rejected", compiler: compiler.clone(), where_, reason: first, compared: 0u64, findings: Vec.new() }) } else {
+            let names_args: Vec<str> = ["--json", "map", "--names", "--all"]
+            let sig_args: Vec<str> = ["--json", "map", "--sig", "--all"]
+            for r in rel {
+                names_args.push(r.clone())
+                sig_args.push(r.clone())
+            }
+            let names = run_tool_in(dir, blood_program(), names_args, blood_hint())?
+            let sigs = run_tool_in(dir, blood_program(), sig_args, blood_hint())?
+            let defs = parse_compiler_defs(names.stdout, sigs.stdout)?
+            for k in missing_sigs(p, results, defs) {
+                let name = defs[k].name.clone()
+                let shown = run_tool_in(dir, blood_program(), ["--json", "show", "--sig", name], blood_hint())?
+                let j = parse_json(shown.stdout) catch { _ => Json.Null }
+                defs[k].sig = j.field_str("text")
+            }
+            let (compared, findings) = compare_front(p, results, defs)
+            let state = if findings.is_empty() { "agreed" } else { "disagreed" }
+            return_front(scratch, FrontEnd { state, compiler: compiler.clone(), where_, reason: "", compared, findings })
+        }
+    } catch {
+        ToolError { message } => return_front(scratch, front_not_checked("the compiler could not be run: $message"))
+    }
+    staged
+}
+
+priv fn return_front(scratch: Option<Scratch>, move f: FrontEnd) -> FrontEnd needs { std.sys.Fs } {
+    if scratch is .Some(s) { s.close() }
+    f
+}

@@ -36,8 +36,11 @@ test "check writes a receipt of the verifier, source-proof and review records" {
         std.test.assert_eq("cert signature", claim(j, "certificate_signature"), "unsigned")
         std.test.assert_eq("build", claim(j, "build"), "none")
         std.test.assert_eq("compiled", claim(j, "compiled_behavior"), "not checked")
+        // The Blood compiler read the ledger as BloodProof did.
+        std.test.assert_eq("front end", claim(j, "front_end"), "agreed")
+        assert r.out.contains("compiler: agreed")
         // Each claim is its record's own.
-        for name in ["source_proof", "review"] {
+        for name in ["source_proof", "front_end", "review"] {
             let sec = j.get(name) ?? jobj()
             assert sec.has("claim")
             assert sec.has("scope")
@@ -53,6 +56,15 @@ test "check writes a receipt of the verifier, source-proof and review records" {
         assert (j.get("build") ?? jobj()) is .Null
         assert (j.get("compiled_behavior") ?? jobj()) is .Null
         assert cli(["verify-receipt", "--receipt", rec.clone(), src.clone(), "--cert", cert.clone()]).code == 0
+        assert cli(["verify-receipt", "--receipt", rec.clone(), "--require-front-end"]).code == 0
+        // A receipt from a run that did not ask the compiler says so, and
+        // `--require-front-end` refuses it.
+        let rec2 = std.path.join(dir, "nocompiler.receipt.json")
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--receipt", rec2.clone(), "--no-compiler"]).code == 0
+        std.test.assert_eq("no compiler", claim(receipt_of(rec2), "front_end"), "not checked")
+        let req = cli(["verify-receipt", "--receipt", rec2.clone(), "--require-front-end"])
+        assert req.code == 1
+        assert req.out.contains("compiler: not checked (--require-front-end)")
     }
 }
 
@@ -97,28 +109,31 @@ fn refusal(r: ReceiptInputs) -> str {
 }
 
 test "a receipt cannot claim more than its records show" {
-    let ok = ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .None, compiled: .None }
+    let ok = ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: front_not_checked("test"), review: empty_review(), build: .None, compiled: .None }
     std.test.assert_eq("passing records", refusal(ok), "")
     let refused = passing_proof()
     refused.refused = 1
-    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: refused, review: empty_review(), build: .None, compiled: .None }).contains("source proof was refused")
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: refused, front_end: front_not_checked("test"), review: empty_review(), build: .None, compiled: .None }).contains("source proof was refused")
     let strict = passing_proof()
     strict.strict = true
     strict.trusted = 1
-    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: strict, review: empty_review(), build: .None, compiled: .None }).contains("refused")
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: strict, front_end: front_not_checked("test"), review: empty_review(), build: .None, compiled: .None }).contains("refused")
     let review = empty_review()
     review.lines.push(CheckLine { qualname: "a.f", ok: false, status: "contract-changed", message: "" })
-    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review, build: .None, compiled: .None }).contains("not matched")
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: front_not_checked("test"), review, build: .None, compiled: .None }).contains("not matched")
     let rejected = empty_review()
     rejected.signature = "rejected"
-    assert !refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: rejected, build: .None, compiled: .None }).is_empty()
+    assert !refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: front_not_checked("test"), review: rejected, build: .None, compiled: .None }).is_empty()
     let spec = BuildSpec { is_blood: true, profile: "release", opt: "", lto: "", target: "", output: "app", codegen_flags: ["--release"] }
     let tc = Toolchain { blood: "blood", backend: Backend { program: "clang", version: "v", host_target: "t" }, env: Vec.new() }
     let leaky = SourceSet { determined: true, reason: "", files: [SourceFile { path: "src/a.blood", digest: "sha512:a", checked: true }, SourceFile { path: "src/extra.blood", digest: "sha512:x", checked: false }] }
     let build = BuildRecord { dir: "", command: ["blood", "build"], exit: 0u8, spec, toolchain: tc, sources: leaky, artifact: FileDigest { path: "app", digest: "sha512:b" } }
-    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .Some(build), compiled: .None }).contains("src/extra.blood")
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: front_not_checked("test"), review: empty_review(), build: .Some(build), compiled: .None }).contains("src/extra.blood")
+    let disagreed = front_not_checked("")
+    disagreed.state = "disagreed"
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: disagreed, review: empty_review(), build: .None, compiled: .None }).contains("the Blood compiler disagreed")
     let ce = CompiledEvidence { record: FileDigest { path: "d.json", digest: "sha512:d" }, signature: "unsigned", key_id: "", profile: "release", subject: jobj() }
-    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .None, compiled: .Some(ce) }).contains("needs a build")
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), front_end: front_not_checked("test"), review: empty_review(), build: .None, compiled: .Some(ce) }).contains("needs a build")
 }
 
 test "gate records a build it cannot see into as such" {

@@ -1,6 +1,7 @@
 // A concrete interpreter for the provable subset, with Blood's runtime
 // semantics: trapping arithmetic, truncating division, silently wrapping
-// conversions, and runtime checks of `requires`, `ensures` and `assert`.
+// conversions, runtime checks of `requires`, `ensures` and `assert`, loops,
+// and failures that `?` propagates and `??` or `catch` handle.
 //
 // BloodProof uses it as an oracle: every refuted obligation is replayed on
 // its counterexample to show the failure is real, and the tests run proved
@@ -10,6 +11,8 @@ namespace bloodproof
 pub enum Stop {
     Trap { kind: str, where_: str, detail: str }
     Ret { value: IVal }
+    /// The function failed with this error tag (see `Program.fail_tags`).
+    Fail { tag: str }
 }
 
 pub fn trap_text(kind: str, where_: str, detail: str) -> str {
@@ -142,7 +145,58 @@ priv fn Interpreter.stmt(mut it: Interpreter, p: Program, d: Def, s: Stmt, mut e
             fail Stop.Ret { value: x }
         }
         .ExprStmt { expr, .. } => { let _ = it.eval(p, d, expr, mut env, "")? }
+        .Fail { error, .. } => {
+            let di = p.find(d.qualname) ?? 0u64
+            let (tag, why) = p.fail_tag(di, error)
+            if tag.is_empty() { fail trap("unmodelled", d.qualname, why) }
+            fail Stop.Fail { tag }
+        }
+        .For { var, lo, hi, inclusive, body, .. } => {
+            let ty = if is_untyped(lo) { it.type_of(p, d, hi, env, "") } else { it.type_of(p, d, lo, env, "") }
+            let a = as_int(it.eval(p, d, lo, mut env, ty)?)
+            let b = as_int(it.eval(p, d, hi, mut env, ty)?)
+            let i = a
+            loop {
+                let done = if inclusive { i > b } else { i >= b }
+                if done { break }
+                let scope: Map<str, Slot> = Map.new()
+                scope.insert(var.clone(), Slot { val: IVal.Int { v: i.clone() }, ty: ty.clone() })
+                env.push(scope)
+                let _ = it.block(p, d, body, mut env)?
+                let _ = env.pop() catch { _ => Map.new<str, Slot>() }
+                it.steps = it.steps + 1
+                if it.steps > it.max_steps { fail trap("step_budget_exceeded", d.qualname, "") }
+                i = i.add(big("1"))
+            }
+        }
+        .While { cond, body, .. } => {
+            loop {
+                if !as_bool(it.eval(p, d, cond, mut env, "")?) { break }
+                let _ = it.block(p, d, body, mut env)?
+                it.steps = it.steps + 1
+                if it.steps > it.max_steps { fail trap("step_budget_exceeded", d.qualname, "") }
+            }
+        }
     }
+}
+
+/// Run the call a `??` or `catch` wraps: its arguments first (their own
+/// failures propagate), then the callee, whose failure is returned as a tag.
+priv fn Interpreter.guarded_call(mut it: Interpreter, p: Program, d: Def, inner: Expr, mut env: Vec<Map<str, Slot>>) -> (IVal, str) fails { Stop } {
+    let .Call { path, args, .. } = inner else { fail trap("unmodelled", d.qualname, "`??` or `catch` on something that is not a call") }
+    let .Some(ci) = p.resolve(path, d.ns) else { fail trap("unmodelled", d.qualname, "call to ${std.text.join(path.clone(), ".")}") }
+    let vals: Vec<IVal> = Vec.new()
+    for k in 0..args.len() {
+        let pty = p.defs[ci].params[k].ty.clone()
+        vals.push(it.eval(p, d, args[k], mut env, pty)?)
+    }
+    let depth = it.depth
+    let out = try { (it.invoke(p, ci, vals)?, "") } catch {
+        Stop.Fail { tag } => (IVal.Unit, tag.clone()),
+        _ => ?,
+    }
+    it.depth = depth
+    out
 }
 
 /// The static type of an expression (the verifier already checked it).
@@ -166,9 +220,11 @@ priv fn Interpreter.type_of(it: Interpreter, p: Program, d: Def, e: Expr, env: [
             }
         }
         .If { then, else_, .. } => {
-            if then.tail is .Some(t) { return it.type_of(p, d, t, env, expected) }
+            let a = it.block_type(p, d, then, env, expected)
+            if a != "unit" { return a }
             if else_ is .Some(b) {
-                if b.tail is .Some(t) { return it.type_of(p, d, t, env, expected) }
+                let bt = it.block_type(p, d, b, env, expected)
+                if bt != "unit" { return bt }
             }
             if expected.is_empty() { "unit" } else { expected.clone() }
         }
@@ -177,7 +233,26 @@ priv fn Interpreter.type_of(it: Interpreter, p: Program, d: Def, e: Expr, env: [
             if p.resolve(path, d.ns) is .Some(k) { p.defs[k].ret.clone() } else { "unit" }
         }
         .Method { name, .. } => name[3..name.len()].clone(),
+        .Block { block, .. } => it.block_type(p, d, block, env, expected),
+        .Try { inner, .. } => it.type_of(p, d, inner, env, expected),
+        .Default { inner, .. } => it.type_of(p, d, inner, env, expected),
+        .Catch { inner, .. } => it.type_of(p, d, inner, env, expected),
     }
+}
+
+/// The type of a block's value, with its own `let`s in scope.
+priv fn Interpreter.block_type(it: Interpreter, p: Program, d: Def, b: Block, env: [Map<str, Slot>], expected: str) -> str {
+    let inner = env.to_vec()
+    let names: Map<str, Slot> = Map.new()
+    inner.push(names)
+    for s in b.stmts {
+        if s is .Let { name, ty, value, .. } {
+            let t = if ty.is_empty() { it.type_of(p, d, value, inner, "") } else { ty.clone() }
+            let last = inner.len() - 1
+            inner[last].insert(name.clone(), Slot { val: IVal.Unit, ty: t })
+        }
+    }
+    if b.tail is .Some(t) { it.type_of(p, d, t, inner, expected) } else { "unit" }
 }
 
 priv fn Interpreter.check(it: Interpreter, v: std.bigint.BigInt, ty: str, d: Def, what: str) -> IVal fails { Stop } {
@@ -223,6 +298,23 @@ priv fn Interpreter.eval(mut it: Interpreter, p: Program, d: Def, e: Expr, mut e
             it.invoke(p, ci, vals)?
         }
         .Method { receiver, name, .. } => it.convert(p, d, receiver, name, mut env)?,
+        .Block { block, .. } => it.block(p, d, block, mut env)?,
+        // A failure is already a `Stop`: `?` only lets it through.
+        .Try { inner, .. } => it.eval(p, d, inner, mut env, expected)?,
+        .Default { inner, fallback, .. } => {
+            let (v, tag) = it.guarded_call(p, d, inner, mut env)?
+            if tag.is_empty() { v } else { it.eval(p, d, fallback, mut env, expected)? }
+        }
+        .Catch { inner, arms, .. } => {
+            let (v, tag) = it.guarded_call(p, d, inner, mut env)?
+            if tag.is_empty() { return v }
+            for a in arms {
+                if a.error != "_" && !p.tags_of(a.error, d.ns).contains(tag) { continue }
+                let .Some(b) = a.body else { fail Stop.Fail { tag: tag.clone() } }
+                return it.block(p, d, b, mut env)?
+            }
+            fail Stop.Fail { tag: tag.clone() }
+        }
     }
 }
 

@@ -147,6 +147,8 @@ pub fn expected_cases(p: Program) -> Vec<DiffCase> {
             } catch {
                 Stop.Trap { kind, where_, .. } => DiffCase { di, args: args.clone(), trap: true, value: "", kind: kind.clone(), where_: where_.clone() },
                 Stop.Ret { value } => DiffCase { di, args: args.clone(), trap: false, value: value.show(), kind: "", where_: "" },
+                // A failure is a result, not a trap: the harness prints it the same way.
+                Stop.Fail { tag } => DiffCase { di, args: args.clone(), trap: false, value: "fail $tag", kind: "", where_: "" },
             }
             if c.trap && (c.kind == "stack_exhaustion" || c.kind == "step_budget_exceeded" || c.kind.starts_with("unmodelled")) { continue }
             out.push(c)
@@ -168,6 +170,36 @@ priv fn unfit(d: Def) -> str {
     ""
 }
 
+/// The harness prints a failure as `fail <tag>`, so it must be able to name
+/// every error a fixture function can raise: each must be declared in the
+/// fixture, and an enum's variants must carry no fields.
+priv fn unfit_errors(p: Program, d: Def) -> str {
+    for f in d.fails {
+        let .Some(e) = p.error_type(f, d.ns) else { return "`fails { $f }`: a fixture declares the errors it raises" }
+        if !e.variants.is_empty() && e.variants.len() != e.plain.len() { return "`fails { $f }`: a fixture's error variants carry no fields" }
+    }
+    ""
+}
+
+/// The patterns that catch every error `d` can raise, with the tag the
+/// interpreter gives each: `Why.Big` for `ns.Why.Big`, `Bad { .. }` for `ns.Bad`.
+priv fn catch_patterns(p: Program, d: Def) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for f in d.fails {
+        let .Some(e) = p.error_type(f, d.ns) else { continue }
+        if seen.contains(e.qualname) { continue }
+        seen.push(e.qualname.clone())
+        let local = if e.qualname.starts_with("${d.ns}.") { e.qualname[d.ns.len() + 1..e.qualname.len()].clone() } else { e.qualname.clone() }
+        if e.variants.is_empty() {
+            out.push(("$local { .. }", e.qualname.clone()))
+        } else {
+            for v in e.variants { out.push(("$local.${v[e.qualname.len() + 1..v.len()]}", v.clone())) }
+        }
+    }
+    out
+}
+
 /// Read a fixture, check that it is inside the subset, and work out its cases.
 pub fn load_fixture(path: str) -> Fixture needs { std.sys.Fs } fails { ToolError } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail ToolError { message: "$path: cannot read the fixture" } }
@@ -178,7 +210,7 @@ pub fn load_fixture(path: str) -> Fixture needs { std.sys.Fs } fails { ToolError
     if p.defs.is_empty() { fail ToolError { message: "$path: the fixture has no functions" } }
     let ns = p.defs[0].ns.clone()
     for d in p.defs {
-        let why = unfit(d)
+        let why = if unfit(d).is_empty() { unfit_errors(p, d) } else { unfit(d) }
         if !why.is_empty() { fail ToolError { message: "$path: ${d.qualname} cannot be in a fixture: $why" } }
         if d.ns != ns { fail ToolError { message: "$path: a fixture has one namespace; ${d.qualname} is not in $ns" } }
     }
@@ -215,7 +247,10 @@ pub fn harness_source(f: Fixture) -> str {
         out.push(if first { "        if" } else { " else if" })
         out.push(" w[0] == \"${d.name}\" {\n")
         // `$$` is a literal `$` in Blood strings, so this writes `out.push("${f(args)}\n")`.
-        out.push("            out.push(\"$${${d.name}(${std.text.join(args, ", ")})}\\n\")\n")
+        // A function that can fail goes through its `bp_show_` helper, which
+        // prints a failure as `fail <tag>`.
+        let callee = if d.fails.is_empty() { d.name.clone() } else { "bp_show_${d.name}" }
+        out.push("            out.push(\"$${$callee(${std.text.join(args, ", ")})}\\n\")\n")
         out.push("        }")
         first = false
     }
@@ -223,6 +258,21 @@ pub fn harness_source(f: Fixture) -> str {
     out.push("    let _ = std.sys.Stdio.write_out(out) catch { _ => () }\n")
     out.push("    0u8\n")
     out.push("}\n\n")
+    for d in f.p.defs {
+        if d.fails.is_empty() { continue }
+        let params: Vec<str> = Vec.new()
+        let names: Vec<str> = Vec.new()
+        for prm in d.params {
+            params.push("${prm.name}: ${prm.ty}")
+            names.push(prm.name.clone())
+        }
+        out.push("priv fn bp_show_${d.name}(${std.text.join(params, ", ")}) -> str {\n")
+        out.push("    let r = ${d.name}(${std.text.join(names, ", ")}) catch {\n")
+        for pat in catch_patterns(f.p, d) { out.push("        ${pat.0} => return \"fail ${pat.1}\",\n") }
+        out.push("    }\n")
+        out.push("    \"$${r}\"\n")
+        out.push("}\n\n")
+    }
     out.push("priv fn bp_diff_u(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0u64 } }\n\n")
     out.push("priv fn bp_diff_i(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0i64 } }\n")
     out

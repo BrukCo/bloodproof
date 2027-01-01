@@ -9,6 +9,7 @@ priv fn expected_trap(kind: str) -> str {
         "postcondition" => "ensures_violation",
         "assertion" => "assertion_failed",
         "lossless_conversion" => "silent_wrap",
+        "invariant" => "assertion_failed",
         _ => "",
     }
 }
@@ -42,10 +43,16 @@ pub fn replay(p: Program, r: DefResult, ob: Obligation) -> str {
             return "this input first hits ${trap_text(kind, where_, detail)}"
         }
         Stop.Ret { .. } => "",
+        Stop.Fail { .. } => "",
     }
     if expected == "silent_wrap" {
         for e in it.events {
             if e.kind == "silent_wrap" { return "confirmed: silent wrap in ${e.where_}: ${e.detail}" }
+        }
+    }
+    if d.body is .Some(body) {
+        if block_has_loop(body) {
+            return "not reproduced: the code runs clean on this input, so the counterexample is a loop state the code may never reach. The loop's invariant (the `assert`s that open its body) is too weak to carry the proof. Strengthen it"
         }
     }
     if !r.callees.is_empty() {

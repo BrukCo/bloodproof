@@ -126,3 +126,72 @@ fn sign_i32(x: i32) -> i32 {
 fn in_range(x: i64, hi: i64) -> bool { x >= 0 && x < hi && hi / (hi - x) >= 1 }
 
 fn pick(c: bool, a: i16) -> i16 { if c { a + 1 } else { a - 1 } }
+
+// ---- match, loops and failures ---------------------------------------------------------
+
+fn classify_i8(x: i8) -> u8 {
+    match x {
+        0 => 0u8,
+        -128 => 9u8,
+        n if n < 0 => 2u8,
+        _ => 3u8,
+    }
+}
+
+fn flag_step(b: bool, x: u8) -> u8 {
+    match b {
+        true => x + 1,
+        false => x - 1,
+    }
+}
+
+// The loop shape of anomalyco/blood#14399: `min(i, k) - 1` inside a loop.
+fn loop_min_minus_one(n: u8, k: u8) -> u64 {
+    let total = 0u64
+    for i in 1u8..=n {
+        let m = if i < k { i } else { k }
+        total = total + (m - 1u8).to_u64()
+    }
+    total
+}
+
+// Overflows once the running sum passes 65535.
+fn sum_below_u16(n: u16) -> u16 {
+    let total = 0u16
+    for i in 0u16..n { total = total + i }
+    total
+}
+
+fn count_bits(x: u32) -> u32 {
+    let n = 0u32
+    let v = x
+    // proof: decreases v
+    while v > 0u32 {
+        n = n + v % 2u32
+        v = v / 2u32
+    }
+    n
+}
+
+pub enum Why { Zero, Big }
+
+pub struct Odd {}
+
+fn checked_half(x: u32) -> u32 fails { Why, Odd } {
+    if x == 0u32 { fail .Zero }
+    if x > 1000000u32 { fail Why.Big }
+    if x % 2u32 == 1u32 { fail Odd {} }
+    x / 2u32
+}
+
+fn half_or(x: u32, d: u32) -> u32 { checked_half(x) ?? d }
+
+fn half_plus_one(x: u32) -> u32 fails { Why, Odd } { checked_half(x)? + 1u32 }
+
+fn half_caught(x: u32) -> u32 {
+    checked_half(x) catch {
+        Why.Zero => 0u32,
+        Why.Big => 1u32,
+        Odd { .. } => 2u32,
+    }
+}

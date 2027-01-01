@@ -1,7 +1,7 @@
 // Command line: prove, certify, check, gate, differential, keygen, verify-cert, verify-receipt.
 //
 // The CLI only orchestrates. Each evidence layer builds its own record in its
-// own module (verifier, proof, certificate, build, differential), and the
+// own module (verifier, proof, frontend, certificate, build, differential), and the
 // receipt module binds them; see docs/DESIGN.md, "Evidence layers".
 //
 // Exit status: 0 when every claim has its proof (and the certificate
@@ -31,6 +31,8 @@ pub struct Options {
     build_dir: str
     require_complete: bool
     require_compiled: bool
+    require_front_end: bool
+    no_compiler: bool
 }
 
 priv fn usage() -> str {
@@ -42,6 +44,8 @@ commands:
   prove FILE...        prove every claimed definition; exit 1 if any is refused
                          --json  --no-replay  --timeout MS
                          --strict  claim every definition, and allow no trusted ones
+                         --no-compiler  do not ask the Blood compiler to confirm it reads
+                                        the files as BloodProof does (recorded)
   certify FILE...      prove, then write a certificate pinning each contract
                          -o, --output PATH (bloodproof.cert.json)  --hash sha512|sha3-512
                          --sign KEY (ML-DSA private key, PEM)  --no-replay  --strict  --timeout MS
@@ -69,7 +73,7 @@ commands:
                        ones it records
                          --receipt PATH  --trust KEY.pub  [FILE...]  --cert PATH
                          --artifact PATH  --differential RECORD
-                         --require-complete  --require-compiled
+                         --require-complete  --require-compiled  --require-front-end
 
   --version            print the version, the solver and OpenSSL
 "
@@ -103,6 +107,8 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
         build_dir: "",
         require_complete: false,
         require_compiled: false,
+        require_front_end: false,
+        no_compiler: false,
     }
     let i = 0u64
     let n = args.len()
@@ -157,6 +163,10 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
             o.json = true
         } else if a == "--no-replay" {
             o.replay = false
+        } else if a == "--no-compiler" {
+            o.no_compiler = true
+        } else if a == "--require-front-end" {
+            o.require_front_end = true
         } else if a == "--require-compiled" {
             o.require_compiled = true
         } else if a == "--require-complete" {
@@ -193,14 +203,16 @@ priv fn load(files: [str], mut out: str) -> Option<Program> needs { std.sys.Fs }
     .Some(Program.new(modules))
 }
 
-priv fn failed(results: [DefResult], strict: bool) -> bool {
-    for r in results { if !r.ok() || (strict && r.verdict == "trusted") { return true } }
+priv fn failed(run: Run, strict: bool) -> bool {
+    if !run.front.ok() { return true }
+    for r in run.results { if !r.ok() || (strict && r.verdict == "trusted") { return true } }
     false
 }
 
 priv struct Run {
     p: Program
     results: Vec<DefResult>
+    front: FrontEnd
 }
 
 priv fn prove_files(o: Options, mut out: str) -> Option<Run> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -215,17 +227,22 @@ priv fn prove_files(o: Options, mut out: str) -> Option<Run> needs { std.sys.Pro
             return .None
         }
     }
-    .Some(Run { p, results })
+    // Ask the Blood compiler whether it reads these files as BloodProof does.
+    let front = if o.no_compiler { front_not_checked("--no-compiler") } else { front_end(o.files, p, results) }
+    .Some(Run { p, results, front })
 }
 
 priv fn cmd_prove(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(run) = prove_files(o, mut out) else { return 2u8 }
-    let bad = failed(run.results, o.strict)
+    let bad = failed(run, o.strict)
     if o.json {
-        out.push(json_report(run.p, run.results, o.replay).pretty())
+        let j = json_report(run.p, run.results, o.replay)
+        j.set("front_end", run.front.json())
+        out.push(j.pretty())
         out.push("\n")
     } else {
         out.push(text_report(run.p, run.results, o.replay))
+        out.push("${run.front.summary()}\n")
         if bad { out.push("Build refused: not every claim has its proof.\n") }
     }
     if bad { 1u8 } else { 0u8 }
@@ -234,7 +251,8 @@ priv fn cmd_prove(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.s
 priv fn cmd_certify(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(run) = prove_files(o, mut out) else { return 2u8 }
     out.push(text_report(run.p, run.results, o.replay))
-    if failed(run.results, o.strict) {
+    out.push("${run.front.summary()}\n")
+    if failed(run, o.strict) {
         out.push("Not certified: fix the refused definitions first. ${o.output} was not written.\n")
         return 1u8
     }
@@ -316,17 +334,22 @@ priv fn run_check(o: Options, mut out: str) -> CheckOutcome needs { std.sys.Proc
     }
     out.push("BloodProof check against ${o.cert} ($alg, certified by ${cert.field_str("tool")})\n")
     out.push("  ${if sig.ok { "✓" } else { "✗" }} ${sig.message}\n\n")
-    let ok = sig.ok
+    let ok = sig.ok && run.front.ok()
     for l in lines {
         out.push("  ${if l.ok { "✓" } else { "✗" }} ${pad(l.qualname, width)}  ${l.message}\n")
         if !l.ok { ok = false }
     }
-    out.push("\n")
+    out.push("\n${run.front.summary()}\n\n")
     let unclaimed = false
     for r in run.results { if r.verdict == "unclaimed" { unclaimed = true } }
     let proved_all = if unclaimed { "Every claim has its proof" } else { "Every definition has its proof" }
     out.push(if ok { "$proved_all, and the certificate matches.\n" } else { "Check failed.\n" })
     CheckOutcome { ok, alg, run: .Some(run), lines, sig }
+}
+
+/// The front-end record of a check.
+priv fn front_of(c: CheckOutcome) -> FrontEnd {
+    if c.run is .Some(run) { run.front.clone() } else { front_not_checked("the check did not run") }
 }
 
 /// The proof and review records of a passed check.
@@ -370,7 +393,7 @@ priv fn cmd_check(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.s
     if o.receipt.is_empty() { return 0u8 }
     let made = try {
         let (proof, review) = check_records(o, c)?
-        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, review, build: .None, compiled: .None }
+        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, front_end: front_of(c), review, build: .None, compiled: .None }
     } catch {
         ToolError { message } => {
             out.push("bloodproof: $message. ${o.receipt} was not written.\n")
@@ -505,7 +528,7 @@ priv fn cmd_gate(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sy
     if o.receipt.is_empty() { return 0u8 }
     let made = try {
         let build = BuildRecord { dir: o.build_dir.clone(), command: o.command.clone(), exit: code, spec, toolchain: tc, sources, artifact: digest_file(c.alg, artifact)? }
-        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, review, build: .Some(build), compiled }
+        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, front_end: front_of(c), review, build: .Some(build), compiled }
     } catch {
         ToolError { message } => {
             out.push("bloodproof: the build passed, but $message. ${o.receipt} was not written.\n")
@@ -581,6 +604,7 @@ priv fn cmd_verify_receipt(o: Options, mut out: str) -> u8 needs { std.sys.Proce
         differential: o.differential.clone(),
         require_complete: o.require_complete,
         require_compiled: o.require_compiled,
+        require_front_end: o.require_front_end,
     }
     let findings = receipt_findings(receipt, q)
     let v = receipt.get("verifier") ?? jobj()

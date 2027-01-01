@@ -5,6 +5,8 @@
 //
 // * `verifier`: which BloodProof, under which model revision;
 // * `source_proof`: the exact source files and what was proved about them;
+// * `front_end`: whether the Blood compiler accepts those files and reads
+//   their claimed signatures as the verifier does;
 // * `review`: the certificate the run was compared with, by its exact bytes;
 // * `build` (gate only): the command, toolchain, flags, the compiled sources
 //   and the artifact's bytes;
@@ -29,6 +31,7 @@ pub struct ReceiptInputs {
     alg: str
     verifier: VerifierIdentity
     proof: ProofRecord
+    front_end: FrontEnd
     review: ReviewRecord
     build: Option<BuildRecord>
     compiled: Option<CompiledEvidence>
@@ -48,9 +51,11 @@ pub fn ci_context() -> Json needs { std.sys.Env } {
 /// The receipt for a run, or why the records do not allow one.
 pub fn build_receipt(r: ReceiptInputs, created: str, ci: Json) -> Json fails { ToolError } {
     if !r.proof.ok() { fail ToolError { message: "no receipt for a run whose source proof was ${r.proof.claim()}" } }
+    if !r.front_end.ok() { fail ToolError { message: "no receipt for a run the Blood compiler ${r.front_end.claim()}" } }
     if !r.review.ok() { fail ToolError { message: "no receipt for a run whose certificate was ${r.review.claim()}" } }
     let claims = jobj()
     claims.set("source_proof", jstr(r.proof.claim()))
+    claims.set("front_end", jstr(r.front_end.claim()))
     claims.set("certificate", jstr(r.review.claim()))
     claims.set("certificate_signature", jstr(r.review.signature))
     if r.build is .Some(b) {
@@ -78,6 +83,7 @@ pub fn build_receipt(r: ReceiptInputs, created: str, ci: Json) -> Json fails { T
     j.set("claims", claims)
     j.set("verifier", r.verifier.json())
     j.set("source_proof", r.proof.json())
+    j.set("front_end", r.front_end.json())
     j.set("review", r.review.json())
     j.set("build", if r.build is .Some(b) { b.json() } else { Json.Null })
     j.set("compiled_behavior", if r.compiled is .Some(c) { c.json() } else { Json.Null })
@@ -104,7 +110,7 @@ pub fn load_receipt(path: str) -> Json needs { std.sys.Fs } fails { ToolError } 
 }
 
 pub fn claims_line(claims: Json) -> str {
-    "source proof: ${claims.field_str("source_proof")} · certificate: ${claims.field_str("certificate")} · build: ${claims.field_str("build")} · build sources: ${claims.field_str("build_sources")} · compiled behaviour: ${claims.field_str("compiled_behavior")}"
+    "source proof: ${claims.field_str("source_proof")} · compiler: ${(claims.get("front_end") ?? Json.Null).str_or("not recorded")} · certificate: ${claims.field_str("certificate")} · build: ${claims.field_str("build")} · build sources: ${claims.field_str("build_sources")} · compiled behaviour: ${claims.field_str("compiled_behavior")}"
 }
 
 // ---- verifying a receipt downstream -------------------------------------------------------
@@ -118,6 +124,7 @@ pub struct ReceiptQuery {
     differential: str
     require_complete: bool
     require_compiled: bool
+    require_front_end: bool
 }
 
 pub struct Finding {
@@ -199,6 +206,10 @@ pub fn receipt_findings(receipt: Json, q: ReceiptQuery) -> Vec<Finding> needs { 
     if q.require_complete {
         let bs = claims.field_str("build_sources")
         out.push(finding(bs == "every compiled source was checked", "build sources: $bs (--require-complete)"))
+    }
+    if q.require_front_end {
+        let fe = (claims.get("front_end") ?? Json.Null).str_or("not recorded")
+        out.push(finding(fe == "agreed", "compiler: $fe (--require-front-end)"))
     }
     if q.require_compiled {
         let cb = claims.field_str("compiled_behavior")
