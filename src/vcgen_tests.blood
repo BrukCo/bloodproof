@@ -77,15 +77,92 @@ test "a contract may not call back into itself" {
     }
 }
 
-test "unsupported constructs are refused, not skipped" {
+priv fn mixed_source() -> str {
+    "namespace t\nstruct P { x: u64 }\nfn s(x: str) -> u64 { 1u64 }\nfn l(n: u64) -> u64 {\n    for i in 0..n { }\n    0u64\n}\nfn b(x: u64) -> u64 { x & 1u64 }\ntype Percent = u64 where self <= 100\n/// proof: trusted checked by hand\nfn t(x: [u8]) -> u64 { 1u64 }\nfn u() -> u64 { missing(1u64) }\nfn ok() -> u64 { 1u64 }\n"
+}
+
+test "outside the subset, a definition is refused only when something claims it" {
     provide { std.sys.Host } {
-        let pr = prove_text("namespace t\nstruct P { x: u64 }\nfn s(x: str) -> u64 { 1u64 }\nfn l(n: u64) -> u64 {\n    for i in 0..n { }\n    0u64\n}\nfn b(x: u64) -> u64 { x & 1u64 }\ntype Percent = u64 where self <= 100\n/// proof: trusted checked by hand\nfn t(x: [u8]) -> u64 { 1u64 }\nfn u() -> u64 { missing(1u64) }\nfn ok() -> u64 { 1u64 }\n")
+        let pr = prove_text(mixed_source())
         // Structs carry no code.
         std.test.assert_eq("names", std.text.join(pr.names(), ","), "t.s,t.l,t.b,t.Percent,t.t,t.u,t.ok")
-        for name in ["t.s", "t.l", "t.b", "t.Percent", "t.u"] { std.test.assert_eq(name, pr.verdict(name), "unsupported") }
+        // Outside the subset, no contract, nothing depends on them: listed, not refused.
+        for name in ["t.s", "t.l", "t.b"] {
+            std.test.assert_eq(name, pr.verdict(name), "unclaimed")
+            assert pr.result(name).ok()
+            assert pr.result(name).claimed.is_empty()
+        }
+        // A `where` predicate is a contract BloodProof cannot check.
+        std.test.assert_eq("t.Percent", pr.verdict("t.Percent"), "unsupported")
+        assert pr.result("t.Percent").reason.contains("it declares a contract")
+        // Inside the subset, a body that cannot be modelled is still refused.
+        std.test.assert_eq("t.u", pr.verdict("t.u"), "unsupported")
         assert pr.verdict("t.t") == "trusted"
         std.test.assert_eq("reason", pr.result("t.t").reason, "checked by hand")
+        std.test.assert_eq("why t", pr.result("t.t").claimed, "it carries a `/// proof:` annotation")
         assert pr.verdict("t.ok") == "proved"
+        std.test.assert_eq("why ok", pr.result("t.ok").claimed, "BloodProof models it")
+    }
+}
+
+test "--strict claims every definition: unsupported constructs are refused, not skipped" {
+    provide { std.sys.Host } {
+        let pr = prove_text_with(mixed_source(), true)
+        for name in ["t.s", "t.l", "t.b", "t.Percent", "t.u"] {
+            std.test.assert_eq(name, pr.verdict(name), "unsupported")
+            assert !pr.result(name).ok()
+        }
+        assert pr.result("t.s").reason.contains("--strict claims every definition")
+        assert pr.verdict("t.t") == "trusted"
+        assert pr.verdict("t.ok") == "proved"
+    }
+}
+
+test "code that calls a function with a requires owes its call sites, even outside the subset" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn half(x: u64) -> u64 requires x > 0 { x / 2 }\nfn shell(xs: str) -> u64 { half(xs.len()) }\nfn other(xs: str) -> u64 { xs.len() }\nfn checks(xs: str) -> u64 {\n    assert xs.len() > 0\n    1u64\n}\n")
+        std.test.assert_eq("shell", pr.verdict("t.shell"), "unsupported")
+        assert pr.result("t.shell").reason.contains("it mentions `t.half`, which has a requires")
+        std.test.assert_eq("other", pr.verdict("t.other"), "unclaimed")
+        // An `assert` in a body BloodProof cannot model is still a claim.
+        std.test.assert_eq("checks", pr.verdict("t.checks"), "unsupported")
+        assert pr.result("t.checks").reason.contains("it declares a contract")
+    }
+}
+
+test "what a claimed definition calls is claimed too" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn loopy(n: u64) -> u64 {\n    for i in 0..n { }\n    1u64\n}\nfn user(n: u64) -> u64 { loopy(n) }\nfn idle(n: u64) -> u64 {\n    for i in 0..n { }\n    1u64\n}\n")
+        std.test.assert_eq("loopy", pr.verdict("t.loopy"), "unsupported")
+        assert pr.result("t.loopy").reason.contains("`t.user` calls it")
+        std.test.assert_eq("idle", pr.verdict("t.idle"), "unclaimed")
+        // `user` is proved against `loopy`'s contract, so `loopy` must hold up.
+        assert pr.verdict("t.user") == "proved"
+    }
+}
+
+test "verdicts map onto pkg/verify's Proof vocabulary" {
+    provide { std.sys.Host } {
+        let pr = prove_files_for_test(["examples/requires_gap.blood"])
+        let j = json_report(pr.p, pr.results, true)
+        let by_name: Map<str, str> = Map.new()
+        if j.get("defs") is .Some(.Arr { items }) {
+            for e in items {
+                let v = if e.get("verify") is .Some(.Str { v }) { v.clone() } else { "null" }
+                by_name.insert(e.field_str("name"), v)
+            }
+        }
+        std.test.assert_eq("half", by_name.get("gap.half") ?? "", "Proved")
+        // The counterexample replays into a real trap.
+        std.test.assert_eq("risky", by_name.get("gap.risky") ?? "", "Violated")
+        // Refuted by a weak callee contract; the code itself runs clean.
+        std.test.assert_eq("halve_one", by_name.get("gap.halve_one") ?? "", "Unknown")
+        // An unclaimed definition is not evidence either way.
+        std.test.assert_eq("main", by_name.get("gap.main") ?? "", "null")
+        // Without replay a refutation is not yet a violation.
+        std.test.assert_eq("no replay", verify_verdict("refuted", false).str_or(""), "Unknown")
+        // A trusted definition is an assumption, not evidence.
+        assert verify_verdict("trusted", false) is .Null
     }
 }
 

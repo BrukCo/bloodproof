@@ -1,9 +1,10 @@
 // Parser: Blood source -> definitions.
 //
-// Every top-level item becomes a `Def`, because every definition must carry
-// its proof. Functions inside the provable subset get a full tree. Anything
-// else is still recorded, with the reason BloodProof cannot model it, so that
-// it is refused (or listed as trusted) instead of being skipped in silence.
+// Every top-level item becomes a `Def`, so that nothing is skipped in silence.
+// Functions inside the provable subset get a full tree. Anything else is still
+// recorded, with the reason BloodProof cannot model it: it is refused (or
+// listed as trusted) when something claims it, and listed as unclaimed when
+// nothing does (see `Program.claims`).
 //
 // Proof annotations are `///` doc comments, so annotated files stay valid Blood:
 //

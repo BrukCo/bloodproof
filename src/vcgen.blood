@@ -66,14 +66,16 @@ pub struct Obligation {
 
 pub struct DefResult {
     di: u64
-    /// proved | refuted | unproved | unknown | unsupported | trusted
+    /// proved | refuted | unproved | unknown | unsupported | trusted | unclaimed
     verdict: str
     obligations: Vec<Obligation>
     reason: str
     callees: Vec<str>
+    /// Why it owes a proof (`Program.claims`); empty when unclaimed.
+    claimed: str
 }
 
-pub fn DefResult.ok(r: DefResult) -> bool { r.verdict == "proved" || r.verdict == "trusted" }
+pub fn DefResult.ok(r: DefResult) -> bool { r.verdict == "proved" || r.verdict == "trusted" || r.verdict == "unclaimed" }
 
 // ---- the program --------------------------------------------------------------
 
@@ -175,6 +177,91 @@ pub fn Program.callees(p: Program, k: u64) -> Vec<str> {
     for c in p.edges[k] { names.push(p.defs[c].qualname.clone()) }
     names.sort()
     names
+}
+
+// ---- claims -------------------------------------------------------------------
+//
+// A definition owes a proof when something claims it:
+//
+// * BloodProof can model it (it parses inside the subset): then every trap and
+//   every contract in it is an obligation, declared or not;
+// * it declares a contract: `requires`, `ensures`, `assert`, a `where`
+//   predicate or a `/// proof:` annotation;
+// * it mentions a function that has a `requires`, so it owes that
+//   function's call sites;
+// * a claimed definition calls it, so that definition's proof rests on it.
+//
+// Anything else is outside the subset, promises nothing, and nothing that is
+// proved depends on it: it is reported UNCLAIMED, not refused. Under
+// `--strict` every definition is claimed. Matching names in unmodelled code is
+// an over-approximation: a false match claims too much, never too little.
+
+priv fn simple_name(name: str) -> str {
+    let parts = name.split(".")
+    if parts.is_empty() { name.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn has_requires(d: Def) -> bool {
+    if d.pre.is_some() { return true }
+    for t in d.item_tokens { if t.kind == Kind.Ident && t.text == "requires" { return true } }
+    false
+}
+
+/// Why the definition's own text makes a claim; empty when it makes none.
+priv fn own_claim(d: Def) -> str {
+    if d.pre.is_some() || d.post.is_some() { return "it declares a contract" }
+    let annotated = d.measure.is_some()
+    for t in d.item_tokens {
+        if t.kind == Kind.Ident && (t.text == "requires" || t.text == "ensures" || t.text == "assert" || t.text == "where") {
+            return "it declares a contract"
+        }
+        if t.kind == Kind.Doc && t.text.trim().starts_with("proof:") { annotated = true }
+    }
+    if annotated { "it carries a `/// proof:` annotation" } else { "" }
+}
+
+priv fn mentioned_guard(d: Def, guarded: Map<str, str>) -> str {
+    let own = simple_name(d.name)
+    for t in d.item_tokens {
+        if t.kind != Kind.Ident || t.text == own { continue }
+        if guarded.lookup(t.text) is .Some(q) { return "it mentions `$q`, which has a requires" }
+    }
+    ""
+}
+
+/// For each definition, why it owes a proof; empty when nothing claims it.
+pub fn Program.claims(p: Program, strict: bool) -> Vec<str> {
+    let guarded: Map<str, str> = Map.new()
+    for d in p.defs { if has_requires(d) { guarded.insert(simple_name(d.name), d.qualname.clone()) } }
+    let why: Vec<str> = Vec.new()
+    for d in p.defs {
+        let reason = if strict {
+            "--strict claims every definition"
+        } else if d.unsupported.is_none() {
+            "BloodProof models it"
+        } else if !own_claim(d).is_empty() {
+            own_claim(d)
+        } else {
+            mentioned_guard(d, guarded)
+        }
+        why.push(reason)
+    }
+    // What a claimed definition calls must hold up too.
+    let work: Vec<u64> = Vec.new()
+    for k in 0..why.len() { if !why[k].is_empty() { work.push(k) } }
+    let i = 0u64
+    loop {
+        if i >= work.len() { break }
+        let k = work[i]
+        i = i + 1
+        for c in p.edges[k] {
+            if why[c].is_empty() {
+                why[c] = "`${p.defs[k].qualname}` calls it"
+                work.push(c)
+            }
+        }
+    }
+    why
 }
 
 priv struct Tarjan {
@@ -821,31 +908,39 @@ pub fn solve(p: Program, mut vs: Vec<FnVerifier>, timeout_ms: u64, mut scratch: 
     errors
 }
 
-/// Verify every definition of the given modules.
-pub fn verify(p: Program, timeout_ms: u64) -> Vec<DefResult> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+/// Verify every claimed definition of the program; report the rest as unclaimed.
+pub fn verify(p: Program, timeout_ms: u64, strict: bool) -> Vec<DefResult> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
     let results: Vec<DefResult> = Vec.new()
     let vs: Vec<FnVerifier> = Vec.new()
     let slots: Vec<u64> = Vec.new()
+    let claims = p.claims(strict)
     for di in 0..p.defs.len() {
         let d = p.defs[di]
         let callees = p.callees(di)
+        let claimed = claims[di].clone()
         if d.trusted is .Some(reason) {
-            results.push(DefResult { di, verdict: "trusted", obligations: Vec.new(), reason: reason.clone(), callees })
+            results.push(DefResult { di, verdict: "trusted", obligations: Vec.new(), reason: reason.clone(), callees, claimed })
             continue
         }
         if d.unsupported is .Some(reason) {
-            results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: reason.clone(), callees })
+            if claimed.is_empty() {
+                let why = "outside the subset ($reason), and nothing claims it"
+                results.push(DefResult { di, verdict: "unclaimed", obligations: Vec.new(), reason: why, callees, claimed })
+            } else {
+                let why = "$reason; it owes a proof because $claimed"
+                results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: why, callees, claimed })
+            }
             continue
         }
         let fv = FnVerifier.new(p, di)
         let built = try { fv.build(p)? } catch {
             ModelError { message } => {
-                results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: message.clone(), callees })
+                results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: message.clone(), callees, claimed })
                 continue
             }
         }
         slots.push(results.len())
-        results.push(DefResult { di, verdict: "pending", obligations: Vec.new(), reason: "", callees })
+        results.push(DefResult { di, verdict: "pending", obligations: Vec.new(), reason: "", callees, claimed })
         vs.push(fv)
     }
     let scratch = Scratch.open()?

@@ -84,7 +84,7 @@ test "a proved refactor keeps the review record's certificate but not the source
 fn empty_review() -> ReviewRecord { ReviewRecord { cert: FileDigest { path: "c", digest: "sha512:c" }, signature: "unsigned", key_id: "", lines: Vec.new() } }
 
 fn passing_proof() -> ProofRecord {
-    ProofRecord { sources: [FileDigest { path: "a.blood", digest: "sha512:a" }], strict: false, proved: 1u64, trusted: 0u64, refused: 0u64, defs: Vec.new() }
+    ProofRecord { sources: [FileDigest { path: "a.blood", digest: "sha512:a" }], strict: false, proved: 1u64, trusted: 0u64, unclaimed: 0u64, refused: 0u64, defs: Vec.new() }
 }
 
 fn no_verifier() -> VerifierIdentity { VerifierIdentity { tool: "t", model: model_revision(), executable: FileDigest { path: "", digest: "" }, solver: "z3", openssl: "o" } }

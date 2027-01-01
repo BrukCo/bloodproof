@@ -2,7 +2,20 @@
 
 ## The rule
 
-Every top-level Blood item is a definition, and every definition needs a proof, as in Rattle. Functions inside the modelled subset get their obligations proved. Anything else (a function with strings or loops, a `type ... where`, an `impl`) is still recorded and **refused** as `UNSUPPORTED`, unless it carries `/// proof: trusted <reason>`. Plain `struct` and `enum` items carry no executable code, and `test` blocks are not part of the built program, so none of them carries an obligation. The tool is fail-closed: nothing it cannot model passes in silence.
+Every top-level Blood item is a definition, and every definition gets a verdict. Plain `struct` and `enum` items carry no executable code, and `test` blocks are not part of the built program, so they are not definitions.
+
+Every **claim** needs a proof, as in Rattle. A definition is claimed when:
+
+1. **BloodProof can model it**: it parses inside the subset. Then every trap and every contract in it is an obligation, declared or not;
+2. **it declares a contract**: `requires`, `ensures`, `assert`, a `where` predicate, or a `/// proof:` annotation;
+3. **it mentions a function that has a `requires`**, so it owes that function's call sites;
+4. **a claimed definition calls it**, so that definition's proof rests on it.
+
+A claimed definition BloodProof cannot model (a function with strings or loops that declares a contract, a `type ... where`, an I/O shell that calls a function with a `requires`) is **refused** as `UNSUPPORTED`, unless it carries `/// proof: trusted <reason>`. Its reason names the rule that claims it. A definition nothing claims is `UNCLAIMED`: listed in every report and record, never refused, and never assumed by a proof. `--strict` claims every definition and refuses `trusted` ones, which is Rattle's full rule.
+
+The tool stays fail-closed where it matters. Nothing that carries a claim passes unchecked, and nothing passes in silence. Rule 3 matches names in code BloodProof cannot parse (any identifier equal to the simple name of a function with a `requires`), so it over-approximates. A false match claims too much and refuses, and it never claims too little.
+
+**Why claims, not definitions.** Blood's testing story is graded: `pkg/verify` reports `Proved`, `Bounded`, `Sampled`, `Violated` or `Unknown`. Most real Blood code is outside the subset. On BloodProof's own source, 6 definitions can be modelled and 345 cannot. Requiring a proof of every definition turns those 345 into `trusted` annotations. An agent, or a hurried human, learns that the annotation is what makes a build pass. Claims keep the annotation for the cases a human must really vouch for: code that promises something, or that proved code depends on.
 
 ## Implementation
 
@@ -40,7 +53,7 @@ Each function is verified on its own. A call `f(args)` contributes:
 2. a fresh result `f(args)`, an **uninterpreted function** application, so equal calls give equal results;
 3. the facts `range(f(args))` and `requires_f(args) ⇒ ensures_f(args, f(args))`.
 
-The facts are sound because, once the whole program is proved, every function terminates without trapping on inputs that satisfy its `requires`, and returns a value that satisfies its `ensures`. This is why a single refused definition refuses the program: the proofs of its callers assume its contract.
+The facts are sound because, once every claim is proved, every claimed function terminates without trapping on inputs that satisfy its `requires`, and returns a value that satisfies its `ensures`. This is why a single refused definition refuses the program: the proofs of its callers assume its contract. It is also why claim rule 4 exists. A callee of a claimed function is itself claimed, so no proof ever rests on an unclaimed definition. Trusted definitions are the stated exception: their callers' proofs assume them.
 
 Paths are handled by symbolic execution. Each obligation is guarded by the path condition and by "has not returned yet". `if` branches are merged with `If(c, a, b)`, and an early `return` sets a symbolic returned flag. `&&` and `||` guard their right-hand side, so `b > 0 && a / b > 1` is safe.
 
@@ -58,6 +71,10 @@ When Z3 refutes an obligation, BloodProof reads the model's parameter values and
 
 - **confirmed**: the expected trap (or silent wrap) happens. The bug is real;
 - **not reproduced**: the code runs clean, so the refutation comes from a callee contract that promises less than its code does. The fix is to strengthen the callee's `ensures`, not the caller.
+
+**In `pkg/verify`'s vocabulary.** Blood's own verification library reports a `Proof`: `Proved`, `Bounded`, `Sampled`, `Violated` or `Unknown`. `prove --json` gives each verdict in that vocabulary too (`verify`), so an agent that already reads `pkg/verify` results reads BloodProof's the same way. `PROVED` is `Proved`. A refutation is `Violated` only when the replay runs an input that meets the `requires` into a real trap (`confirmed`, or `this input first hits`). Otherwise, and for every other refusal, it is `Unknown`. `TRUSTED` and `UNCLAIMED` map to `null`, because an assumption and a non-claim are not evidence either way. BloodProof never reports `Bounded` or `Sampled`: its answers are for every input or none.
+
+**For agents.** `skills/bloodproof/SKILL.md` follows the format of Blood's own skill. It gives the loop, how to fix each verdict from the JSON, and the moves that would game the gate: adding `trusted`, deleting contracts, running `certify` to turn CI green, and editing signed records. When CI checks a signed certificate with `--trust`, it catches those moves anyway, because the agent holds no signing key. The skill tells an agent not to try them.
 
 The Rattle edition of proof-gap-lab used the same check: every refused theorem was replayed on Rattle's interpreter.
 
@@ -77,7 +94,8 @@ This is evidence, not a proof of BloodProof itself: the encoding is trusted, as 
 A certificate maps each definition to its verdict, its contract fingerprint and its source fingerprint:
 
 - proved definitions are checked against the **contract** fingerprint. Bodies may change while their proofs still pass; changed contracts must be re-reviewed;
-- trusted definitions are checked against the **source** fingerprint.
+- trusted definitions are checked against the **source** fingerprint;
+- unclaimed definitions are recorded as `unclaimed`. Deleting a contract (and its `trusted` note) is the cheapest way out of a proof, and `prove` accepts the result. `check` does not: a definition certified with any other verdict that is now unclaimed fails as `claim-withdrawn`, until a reviewer re-certifies it.
 
 Fingerprints are computed over the token stream (kind and text of each token), so whitespace and `//` comments do not matter, but `///` doc comments do, because proof annotations live there.
 
@@ -134,11 +152,11 @@ The verifier identity also records the digest of the running executable (from `a
 
 ### Source proof
 
-The proof is `vcgen`'s. The proof record adds what the proof is about but does not itself carry: the exact bytes of the files it read. Certificates fingerprint token streams, so that comments and layout do not force a re-review. Proof records digest bytes, so that they name one input. The record lists each definition's verdict, the counts, and `--strict`. Its claim is `proved` when nothing was refused (and, under `--strict`, nothing trusted).
+The proof is `vcgen`'s. The proof record adds what the proof is about but does not itself carry: the exact bytes of the files it read. Certificates fingerprint token streams, so that comments and layout do not force a re-review. Proof records digest bytes, so that they name one input. The record lists each definition's verdict, the counts (proved, trusted, unclaimed, refused), and `--strict`. Its claim is `proved` when no claim was refused (and, under `--strict`, nothing was trusted). Its scope says that unclaimed definitions are listed, not proved.
 
 ### Review
 
-The certificate is described [above](#certificates-and-hashing). For one run, the review record holds the certificate file's byte digest, its signature status (`verified`, `present, not verified`, `unsigned` or `rejected`), the key id that verified it, and each definition's status from the comparison: `contract-match`, `body-changed` (proved, contract unchanged), `trusted-source-match`, or a failure code. Its claim is `matched` when every definition passed and the signature was not rejected.
+The certificate is described [above](#certificates-and-hashing). For one run, the review record holds the certificate file's byte digest, its signature status (`verified`, `present, not verified`, `unsigned` or `rejected`), the key id that verified it, and each definition's status from the comparison: `contract-match`, `body-changed` (proved, contract unchanged), `trusted-source-match`, `unclaimed-match`, or a failure code (`claim-withdrawn` among them). Its claim is `matched` when every definition passed and the signature was not rejected.
 
 ### Build
 
@@ -202,6 +220,7 @@ What a receipt does **not** say: that the artifact is correct. The proof covers 
 ## Limits and next steps
 
 - The subset: no loops (they would need loop invariants), `match`, structs, enums, strings, vectors, generics, effects or failures. Loops with `/// proof: invariant` annotations and structs of scalars are the natural next steps.
+- Claim rule 3 matches names, not resolved calls, in code BloodProof cannot parse. It errs towards claiming, so an unrelated local that shares a name with a function that has a `requires` makes its definition claimed.
 - Non-linear arithmetic can make Z3 return `unknown`. That is reported as `UNKNOWN` and refused; `--timeout` raises the per-obligation limit.
 - It proves the source only. It does not prove the Blood compiler's output, unlike Rattle's compiled-proof tier. The differential layer samples compiled behaviour on boundary cases of the same constructs; it is a test, not a proof, and it is about the toolchain, not the artifact.
 - The source set is read from a package's `package.blood`; workspace builds are recorded as `not determined`.
