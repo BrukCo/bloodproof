@@ -11,9 +11,10 @@ BloodProof is a Blood program (`package.blood`, toolchain 0.0.30). It has its ow
 | Tool | Used for | Found via |
 |---|---|---|
 | [Z3](https://github.com/Z3Prover/z3) (4.13 or newer) | proving obligations, finding counterexamples | `BLOODPROOF_Z3`, else `z3` on `PATH` |
-| OpenSSL (3.5 or newer) | SHA-512 / SHA3-512 fingerprints, ML-DSA key generation, signing and verification | `BLOODPROOF_OPENSSL`, else `openssl` on `PATH` |
+| OpenSSL (3.5 or newer) | SHA-512 / SHA3-512 fingerprints and file digests, ML-DSA key generation, signing and verification | `BLOODPROOF_OPENSSL`, else `openssl` on `PATH` |
+| Blood (0.0.30) and its Clang backend | only `differential`: building the fixture harness; `gate` records their identity in the build record | `BLOODPROOF_BLOOD`, else `blood` on `PATH`; Blood's own `BLOOD_CC`, else `clang` |
 
-Both run as subprocesses through `std.sys.Process`, with inputs passed as files in a private (mode 0700) scratch directory that is removed afterwards. A missing tool is a usage error (exit 2), never a pass.
+They run as subprocesses through `std.sys.Process`, with inputs passed as files in a private (mode 0700) scratch directory that is removed afterwards. A missing tool is a usage error (exit 2), never a pass.
 
 **One solver run per program.** `vcgen.blood` turns each function into SMT-LIB 2 text. Every intermediate value is bound to a fresh constant by an equation (`|t:N|`, `|c:N|` for call results), so terms stay small and linear in the size of the function. Each function's facts sit inside `(push 1)` / `(pop 1)`, and each obligation inside a nested scope that asserts its negation, followed by `(check-sat)` and `(get-value ...)` for the counterexample. Markers printed with `(echo ...)` tie every answer back to its obligation, and `smt.blood` parses Z3's S-expression output. `sat` means refuted, `unsat` proved, anything else `UNKNOWN`.
 
@@ -66,6 +67,8 @@ The Rattle edition of proof-gap-lab used the same check: every refused theorem w
 - `src/vcgen_tests.blood` holds one small program per rule, with a negative case beside each positive one. `src/examples_tests.blood` and `src/cli_tests.blood` pin the verdicts of the examples, the certificate checks and every signing path.
 - `blood test` runs all of them; CI runs them on Ubuntu 26.04 with the distribution's Z3 and OpenSSL.
 - `scripts/blood-check.sh` confirms that every example is valid Blood and behaves as the model predicts, including the runtime trap in `requires_gap`.
+- `bloodproof differential fixtures/boundaries.blood` checks the interpreter, the oracle for replay and for the soundness tests, against what the real compiler builds, at each optimisation profile. See [the differential fixture](#model-against-compiler-the-differential-fixture).
+- `src/verifier_tests.blood` pins the model revision to the model's source, so a verdict's recorded revision names one model.
 
 This is evidence, not a proof of BloodProof itself: the encoding is trusted, as Rattle trusts its front end.
 
@@ -87,7 +90,7 @@ Fingerprints are computed over the token stream (kind and text of each token), s
 | Algorithm | ML-DSA-65 (FIPS 204, NIST category 3) by default; ML-DSA-44 and ML-DSA-87 selectable | the NIST post-quantum signature standard; 65 balances strength and size |
 | Implementation | the `openssl` command, 3.5 or newer (`genpkey`, `pkeyutl -rawin`, `dgst`) | maintained and audited; Blood's own crypto packages have no ML-DSA and no audit, and BloodProof hand-rolls nothing |
 | Message | canonical JSON of the certificate without `signature` (sorted keys, no whitespace, UTF-8) | stable across tools and re-serialisation |
-| Context | `bloodproof-certificate/1` (FIPS 204 context string) | domain separation: a signature cannot be replayed for another purpose |
+| Context | one FIPS 204 context string per document kind: `bloodproof-certificate/1`, `bloodproof-differential/1`, `bloodproof-receipt/1` | domain separation: a signature over one kind of document never verifies as another |
 | Key identity | SHA-512 of the raw public key, stored as `key_id` | selects the trusted key; the algorithm is also recorded, never guessed |
 | Keys | PKCS#8 PEM private key, created with mode 0600 and never overwritten; encrypted with AES-256-CBC (PBES2, PBKDF2-HMAC-SHA256) under `BLOODPROOF_KEY_PASSPHRASE` when set; SPKI PEM public key | standard formats that other tools can read |
 | Passphrase | read by OpenSSL from the environment (`-pass env:` / `-passin env:`), never on a command line | keeps it out of process listings; an encrypted key without the variable fails instead of prompting |
@@ -98,8 +101,107 @@ Pure ML-DSA, not a hybrid with Ed25519: no verifier of these certificates needs 
 
 **Example key.** `examples/ledger.cert.json` is signed with a key whose private half is kept outside the repository (encrypted, passphrase in the maintainer's keychain). `examples/ledger.pub.pem` is its public half, and CI verifies the signature.
 
+## Evidence layers
+
+A green CI run can mean several different things: the source was proved, a reviewer accepted the contracts, something was built, the compiler behaves as the model says. BloodProof keeps each in its own layer. Every layer has one **subject**, produces one **record**, and that record states its own **claim** and **scope**. No layer claims anything about another layer's subject.
+
+| Layer | Subject | Record | Module | Leaves the run as |
+|---|---|---|---|---|
+| Verifier and model | BloodProof itself: version, model revision, executable, Z3, OpenSSL | `VerifierIdentity` | `verifier.blood` | part of every receipt and differential record |
+| Source proof | the source files (exact bytes), under the model | `ProofRecord` | `proof.blood` (proof by `vcgen.blood`) | the receipt's `source_proof` |
+| Review | the certificate: what a reviewer accepted | `ReviewRecord` | `certificate.blood` | the certificate file, and the receipt's `review` |
+| Build | the artifact, its toolchain and flags, the sources it compiles | `BuildRecord` | `build.blood` | the receipt's `build` |
+| Model against compiler | a toolchain, its flags, a fixture, and the model | differential record | `differential.blood` | a standalone `bloodproof-differential/1` file |
+| Receipt | one run: binds the others by digest | run receipt | `receipt.blood` | a `bloodproof-receipt/1` file |
+
+`evidence.blood` holds the shared vocabulary (file digests), `signing.blood` the one signing scheme with a context per document kind, and `cli.blood` only orchestrates: it asks each layer for its record and hands them to the receipt.
+
+Three rules hold the layers apart:
+
+1. **One subject per record.** A proof record is about source bytes, never about a binary. A build record says what was built, never that it works. A differential record is about a toolchain and the model, never about an artifact.
+2. **Claims are computed, not written.** A receipt's `claims` are the `claim` of each record it binds. The receipt module refuses to issue a receipt from a record that did not show what it must (a refused proof, an unmatched certificate, a rejected signature, a build that compiles unchecked sources, compiled evidence without a build). So a receipt cannot claim more than its records show, whichever command asks for it.
+3. **Each layer changes on its own clock.** The certificate changes only on re-certification, so proved refactors keep it. Differential records change with the toolchain. Receipts change every run. An unchanged certificate digest across two receipts means the same reviewed contracts. A new source or artifact digest means a new build, and the receipt says no proof covers it.
+
+### Verifier and model
+
+Every verdict rests on BloodProof's model of Blood: the subset the parser accepts, the SMT encoding, and the interpreter that replays counterexamples and judges the differential fixture. The model has a **revision**, `blood-<release>/<n>`: the Blood release it was checked against, and a counter.
+
+The revision is pinned to the model's source. `model_pin()` is the SHA-512 of the model files (`ast`, `lexer`, `parser`, `vcgen`, `interp`), ignoring blank lines and whole-line comments, and `src/verifier_tests.blood` recomputes it. Any change to what the model means fails that test until the revision is bumped and the pin updated. A recorded revision therefore names exactly one model.
+
+Receipts and differential records carry the revision; certificates do not. A new model must not undo a reviewer's acceptance of a contract, but it does change what a run's verdict rests on, and it voids differential records made under the old one.
+
+The verifier identity also records the digest of the running executable (from `argv[0]`, searched on `PATH`), and the Z3 and OpenSSL versions.
+
+### Source proof
+
+The proof is `vcgen`'s. The proof record adds what the proof is about but does not itself carry: the exact bytes of the files it read. Certificates fingerprint token streams, so that comments and layout do not force a re-review. Proof records digest bytes, so that they name one input. The record lists each definition's verdict, the counts, and `--strict`. Its claim is `proved` when nothing was refused (and, under `--strict`, nothing trusted).
+
+### Review
+
+The certificate is described [above](#certificates-and-hashing). For one run, the review record holds the certificate file's byte digest, its signature status (`verified`, `present, not verified`, `unsigned` or `rejected`), the key id that verified it, and each definition's status from the comparison: `contract-match`, `body-changed` (proved, contract unchanged), `trusted-source-match`, or a failure code. Its claim is `matched` when every definition passed and the signature was not rejected.
+
+### Build
+
+`gate` runs the build only when the check passes, and the build layer records what it did:
+
+| Field | What |
+|---|---|
+| `command`, `dir`, `exit` | the build command, the directory it ran in (`--build-dir`), its exit code |
+| `profile`, `opt`, `lto`, `target`, `codegen_flags` | for a `blood build` command: `dev`, `release` or `default` (no flag), and the flags that change code generation. `--pgo` is left out of `codegen_flags`: its profile belongs to one program, not to the toolchain |
+| `toolchain` | `blood --version`; the backend compiler (`BLOOD_CC`, else `clang`), its version and host target; `BLOOD_CC`, `BLOOD_CPU`, `BLOOD_DEV_BACKEND`, `BLOOD_DEV_CC` when set |
+| `sources` | the `.blood` files the build compiles, each with its digest and whether it was checked |
+| `artifact` | the built file (`--artifact`, else the build command's `-o`) and its byte digest |
+
+**The source set** closes the gap between "these files were proved" and "this artifact was built". For a `blood build` of a package, BloodProof reads the build directory's `package.blood`, lists every `.blood` file under its `src`, and marks each one checked when a proved source has exactly its bytes. Matching by bytes, not paths, means it does not matter where the check and the build ran from. If any compiled source was not checked, the gate refuses before the build runs: that is the same rule as everywhere else in BloodProof, applied to files. Trusted definitions are fine; unchecked files are not. When the set cannot be determined (the command is not a `blood build`, or the directory holds a workspace), the record says `not determined` and why, and `verify-receipt --require-complete` will not accept it.
+
+The build record's claim is always `recorded, not proved`. Nothing in BloodProof checks the artifact's machine code.
+
+**Digests identify, they do not reproduce.** Blood 0.0.30 builds are not always bit-for-bit reproducible on macOS (two `--release` builds of the same source can differ), so a rebuild may get a new artifact digest. A build record names one build.
+
+### Model against compiler: the differential fixture
+
+Replay and the soundness tests check the prover against BloodProof's own interpreter. Both assume that the interpreter is what Blood does. The compiler can break that assumption even where the source model is right. [anomalyco/blood#14399](https://github.com/anomalyco/blood/issues/14399) is an example: with Apple clang 21 on macOS arm64, a `--release` build (and a build with no profile flag) computes `std.num.min(i, n) - 1` in a loop as `i - 1`, while `--dev` and `--opt 1` are right. That code uses vectors and loops, outside the subset, so no proof was wrong. But a proof about the source says nothing about that binary, and the same could happen inside the subset.
+
+This layer measures that gap for one toolchain. Its subject is the toolchain and the model, never an artifact, so it has its own document:
+
+1. **The fixture** is a Blood file of functions inside the subset, with integer or `bool` parameters and results, one namespace, no `main`. [`fixtures/boundaries.blood`](../fixtures/boundaries.blood) has 41: trapping `+ - *` and unary `-` at every width, the same under `@overflow(wrap)`, `/` and `%` signed and unsigned (including `MIN / -1` under wrap), every kind of conversion, signed and unsigned comparisons, early `return`, `requires`, `ensures`, `assert`, short-circuit guards, and the `min(i, n) - 1` shape of #14399 without its loop (which does not reproduce that bug).
+2. **Cases.** Each parameter takes its type's boundary values: MIN, MIN+1, -2^(n/2), -2, -1, 0, 1, 2, 2^(n/2), MAX-1, MAX (signed); 0, 1, 2, 2^(n/2), 2^(n-1), MAX-1, MAX (unsigned). Every combination runs, up to 512 per function: 2,556 cases for the shipped fixture, 416 of them traps.
+3. **Expected outcomes** come from the interpreter: a value, or a trap kind and the function it happens in.
+4. **The harness** is the fixture plus a generated `main` that reads `name arg...` lines from a file and prints one result per line. Inputs arrive at run time, so Clang cannot fold the cases into constants. It is built with `blood build` and each profile's flags, in a private scratch package.
+5. **Comparison.** Expected returns run in one process. Each expected trap runs in its own, because a trap ends the process, and the `blood trap: <kind> in <pkg>:<function>` line must name the same kind and function. If the batch fails, every case is re-run alone to name the one that differs.
+
+`bloodproof differential FIXTURE --profile ... --record PATH [--sign KEY]` writes the **differential record** (`bloodproof-differential/1`): its `subject` (toolchain identity and fixture digest), the verifier identity (with the model revision), and for each profile its flags, case counts, claim (`matched`, `differs` or `not checked`) and every difference. `--json` prints it. Profiles are `dev`, `release`, `default` (no flag), `opt0`...`opt3`, `opts` and `optz`; `dev` and `release` by default.
+
+**Citing a record.** `gate --differential RECORD` cites a record for the build's compiled behaviour. Before the build runs, the gate requires that the record was made under this verifier's model revision; that its toolchain identity equals this environment's (Blood version, backend version, host target, and the `BLOOD_*` variables); that it has a profile whose flags are exactly the build's `codegen_flags` (no flags means `default`, not `release`); and that this profile matched. Otherwise the gate refuses. One record serves every build with the same toolchain and flags, which is what its subject says it should.
+
+A record is a measurement anyone can repeat, not a human's acceptance, so an unsigned record may be cited. The receipt records its signature status. With `--trust`, a signed record must verify; a rejected signature refuses the gate.
+
+A match is evidence about this Blood, this Clang, these flags and these cases, nothing more. A difference means compiled code does not do what the proofs assume: do not trust compiled results from that toolchain and profile until it is explained. The test suite injects a miscompile (a `blood` wrapper that changes one answer) and requires the differential to catch it.
+
+### Run receipts
+
+`check --receipt PATH` and `gate --receipt PATH` issue a `bloodproof-receipt/1` file after a passing run, and only then. It binds:
+
+| Section | Record | Present |
+|---|---|---|
+| `verifier` | `VerifierIdentity` | always |
+| `source_proof` | `ProofRecord`: each source's path and byte digest, verdicts, counts | always |
+| `review` | `ReviewRecord`: the certificate's byte digest and signing key id, signature status, each definition's status | always |
+| `build` | `BuildRecord` | `gate` |
+| `compiled_behavior` | the cited differential record's path, digest, key id, signature status, matched profile and subject | `gate --differential` |
+| `claims` | each record's claim: `source_proof`, `certificate`, `certificate_signature`, `build`, `build_sources`, `compiled_behavior` | always |
+| `ci` | on GitHub Actions: repository, commit, ref, workflow, run id and attempt | on CI |
+| `created`, `hash` | RFC 3339 time; the certificate's digest algorithm | always |
+
+Each section carries its record's own `claim` and `scope`. The receipt is signed (optionally, `--sign`) under `bloodproof-receipt/1`.
+
+`verify-receipt` is the downstream check. It verifies the signature, then re-digests what it is given and compares with the records: the source files (all of them, and only them), `--cert`, `--artifact` and `--differential`. `--require-complete` requires that every compiled source was checked; `--require-compiled` requires a cited differential record. So a deploy step can insist that the artifact it ships is the one a passing, signed run built, from sources that were all proved, with a toolchain whose compiled behaviour was measured.
+
+What a receipt does **not** say: that the artifact is correct. The proof covers the sources under the model; the build record says this artifact was built from exactly those sources with this toolchain; the differential record says this toolchain compiles the fixture's cases the way the model says. None of them checks the artifact's machine code.
+
 ## Limits and next steps
 
 - The subset: no loops (they would need loop invariants), `match`, structs, enums, strings, vectors, generics, effects or failures. Loops with `/// proof: invariant` annotations and structs of scalars are the natural next steps.
 - Non-linear arithmetic can make Z3 return `unknown`. That is reported as `UNKNOWN` and refused; `--timeout` raises the per-obligation limit.
-- It proves the source only. It does not prove the Blood compiler's output, unlike Rattle's compiled-proof tier.
+- It proves the source only. It does not prove the Blood compiler's output, unlike Rattle's compiled-proof tier. The differential layer samples compiled behaviour on boundary cases of the same constructs; it is a test, not a proof, and it is about the toolchain, not the artifact.
+- The source set is read from a package's `package.blood`; workspace builds are recorded as `not determined`.

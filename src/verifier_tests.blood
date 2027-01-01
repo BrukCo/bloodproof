@@ -1,0 +1,35 @@
+// The verifier layer: the model revision names exactly one model.
+namespace bloodproof
+
+test "the model revision is pinned to the model's source" {
+    provide { std.sys.Host } {
+        let texts: Vec<str> = Vec.new()
+        for f in model_files() { texts.push(std.sys.Fs.read_text(f)?) }
+        let scratch = Scratch.open()?
+        let hex = digests(mut scratch, "sha512", [model_preimage(model_files(), texts)])?
+        scratch.close()
+        let now = "sha512:${hex[0]}"
+        if now != model_pin() {
+            std.test.fail_msg("the semantic model changed since ${model_revision()} was pinned: bump model_revision() in src/verifier.blood and set model_pin() to \"$now\"")
+        }
+    }
+}
+
+test "comments and layout are not model changes; code is" {
+    let a = model_preimage(["m.blood"], ["fn f() {\n    // why\n    1\n}\n"])
+    let b = model_preimage(["m.blood"], ["fn f() {\n\n        1\n}\n/// doc\n"])
+    let c = model_preimage(["m.blood"], ["fn f() {\n    2\n}\n"])
+    std.test.assert_eq("layout", a, b)
+    assert a != c
+}
+
+test "the verifier identity names the tool, the model and the solver" {
+    provide { std.sys.Host } {
+        let v = verifier_identity("sha512")?
+        std.test.assert_eq("tool", v.tool, "bloodproof ${tool_version()}")
+        std.test.assert_eq("model", v.model, model_revision())
+        assert v.solver.starts_with("z3 ")
+        let j = v.json()
+        assert j.has("executable")
+    }
+}

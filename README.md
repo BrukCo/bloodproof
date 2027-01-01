@@ -24,7 +24,7 @@ A verifier and build gate for the [Blood](https://github.com/anomalyco/blood) pr
 > **BloodProof is an experimental research project. It is not production ready.**
 >
 > - **Use it at your own risk.** It is provided "as is", without warranty of any kind (see the [MIT licence](LICENSE)).
-> - **A "PROVED" verdict is not a guarantee** that your program is correct or secure. BloodProof checks a small subset of Blood, trusts its own model of Blood's semantics, and does not check what the Blood compiler produces. See [What BloodProof trusts](#what-bloodproof-trusts).
+> - **A "PROVED" verdict is not a guarantee** that your program is correct or secure. BloodProof checks a small subset of Blood, trusts its own model of Blood's semantics, and does not prove what the Blood compiler produces. See [What BloodProof trusts](#what-bloodproof-trusts).
 > - **Do not rely on it** for safety-critical, financial, medical or security decisions.
 > - **Not affiliated** with the Blood project, Anthropic, or the Rattle project.
 > - The signing key in `examples/` exists only for the demo. Never use it to sign anything real.
@@ -154,6 +154,7 @@ flowchart LR
     H --> I["check / gate<br/>in CI"]
     I -- pass --> J["blood build"]
     I -- fail --> K["build refused"]
+    J --> L["run receipt<br/>(binds proof, review,<br/>build and differential records)"]
 ```
 
 For each function, BloodProof checks:
@@ -182,6 +183,11 @@ For each function, BloodProof checks:
 | `bloodproof certify FILES... -o cert.json [--sign KEY]` | Prove, then write a certificate (optionally signed). |
 | `bloodproof check FILES... --cert cert.json [--trust KEY.pub]` | Re-prove and compare with the certificate. Your CI gate. |
 | `bloodproof gate FILES... --cert cert.json -- <build cmd>` | Run the build **only** if `check` passes. |
+| `... --receipt run.json [--sign KEY]` | On `check` or `gate`: write a [run receipt](#evidence-layers) after a passing run. |
+| `bloodproof gate ... [--build-dir DIR] -- blood build ...` | Also refuses a build that compiles a source the check never saw. |
+| `bloodproof gate ... --differential RECORD -- blood build ...` | Also requires a differential record that matches the build's toolchain and flags. |
+| `bloodproof differential FIXTURE [--profile P]... [--record PATH]` | Build a fixture with the real compiler, compare every boundary case with BloodProof's interpreter, and record the result. |
+| `bloodproof verify-receipt --receipt run.json [--trust KEY.pub] [FILES...] [--cert C] [--artifact A] [--differential R]` | Check a receipt's signature, and that the files are the ones it records. `--require-complete`, `--require-compiled`. |
 | `bloodproof keygen signing.key signing.pub.pem` | Make an ML-DSA-65 key pair. |
 | `bloodproof verify-cert --cert cert.json --trust KEY.pub` | Verify a certificate's signature only. |
 
@@ -252,6 +258,61 @@ Every definition has its proof, and the certificate matches.
 
 BloodProof implements no cryptography itself: every hash, key and signature comes from the `openssl` command (3.5 or newer). Fingerprints are SHA-512 (or SHA3-512), keys are stored encrypted with AES-256 when `BLOODPROOF_KEY_PASSPHRASE` is set, and signatures are bound to the context string `bloodproof-certificate/1`. The details are in [docs/DESIGN.md](docs/DESIGN.md#certificates-and-hashing).
 
+---
+
+<a id="evidence-layers"></a>
+
+## 🧾 Evidence layers
+
+A passing CI run can mean several things. BloodProof keeps each in its own layer, with its own subject, and no layer claims anything about another's:
+
+| Layer | About | Changes when | Where |
+|---|---|---|---|
+| 🛡️ **Source proof** | the exact source files, for every input, under BloodProof's model of Blood | every run | the receipt's `source_proof` |
+| 🔏 **Review** | the certificate: what a reviewer accepted | only on re-certification: **proved refactors keep it** | `bloodproof.cert.json` |
+| 🏗️ **Build** | the artifact, the Blood + Clang toolchain, the flags, and the sources it compiles | every build | the receipt's `build` |
+| 🔬 **Model against compiler** | a toolchain and its flags: does compiled code do what the model says? | when the toolchain changes | a standalone differential record |
+| 🧾 **Receipt** | one run: binds the others by digest | every run | `--receipt run.json` |
+
+Underneath them all is the **verifier identity**: the BloodProof version, the executable's digest, Z3, OpenSSL and the **model revision** (`blood-0.0.30/1`). A test pins the revision to the model's source code, so the recorded revision names exactly one model.
+
+A receipt's claims are its records' own claims, and it cannot be issued from a record that didn't pass:
+
+```bash
+# Once per toolchain: measure how it compiles the boundary fixture (release here).
+bin/bloodproof differential fixtures/boundaries.blood --profile release --record differential.json
+
+# Every build: prove, compare with the certificate, check the build's sources, cite the record, build.
+bin/bloodproof gate src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem \
+    --differential differential.json --receipt run.json --sign signing.key \
+    -- blood build app.main --release -o bin/app
+```
+
+```
+Compiled behaviour: differential.json matches this toolchain and flags (profile release).
+Running: blood build app.main --release -o bin/app
+Receipt written: run.json, signed ML-DSA-65 by sha512:383718a6f46f9448...
+  claims: source proof: proved · certificate: matched · build: recorded, not proved · build sources: every compiled source was checked · compiled behaviour: differential record matches this toolchain and flags
+```
+
+Three properties fall out of the separation:
+
+- **Same certificate, new build.** Two receipts with the same certificate digest saw the same reviewed contracts. A new source or artifact digest means a new build, and the receipt says plainly that no proof covers the artifact.
+- **Every compiled file was checked.** `gate` lists every `.blood` file that `blood build` compiles. If any of them doesn't match the bytes of a checked source, it refuses to build.
+- **Compiled behaviour has its own boundary.** A differential record is about a toolchain, not your binary. `gate` accepts one only if it was made with the same Blood, the same Clang, the same `BLOOD_*` settings, the same flags and the same model revision.
+
+Downstream, before deploying `bin/app`:
+
+```bash
+bin/bloodproof verify-receipt --receipt run.json --trust signing.pub.pem src/*.blood \
+    --cert bloodproof.cert.json --artifact bin/app --differential differential.json \
+    --require-complete --require-compiled
+```
+
+**Why compiled behaviour needs its own layer.** Take [anomalyco/blood#14399](https://github.com/anomalyco/blood/issues/14399). With Apple clang 21, a `--release` Blood build computes `min(i, n) - 1` in a loop as `i - 1`, while `--dev` gets it right. That code is outside BloodProof's subset, so no proof was wrong, but a proof about the source says nothing about that binary. `bloodproof differential fixtures/boundaries.blood` builds 41 functions at each profile and checks all 2,556 boundary cases against the interpreter: overflow at every width, wrapping, `MIN / -1`, conversions and contracts. On Apple clang 21 they all match under dev, release, opt1 and opt3.
+
+Every record, field and rule is in [docs/DESIGN.md](docs/DESIGN.md#evidence-layers).
+
 ### Use it in GitHub Actions
 
 ```yaml
@@ -266,7 +327,20 @@ jobs:
           git clone --depth 1 https://github.com/BrukCo/bloodproof /tmp/bloodproof
           sh /tmp/bloodproof/scripts/install-blood.sh /opt/blood
           cd /tmp/bloodproof && /opt/blood/blood build bloodproof.main -o /usr/local/bin/bloodproof
+          echo /opt/blood >> "$GITHUB_PATH"
       - run: bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem
+      # Or gate the build, and keep a receipt of what was checked and built:
+      - run: |
+          bloodproof differential /tmp/bloodproof/fixtures/boundaries.blood --profile release --record differential.json
+          bloodproof gate src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem \
+            --differential differential.json --receipt bloodproof.receipt.json \
+            -- blood build app.main --release -o bin/app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodproof-evidence
+          path: |
+            bloodproof.receipt.json
+            differential.json
 ```
 
 ---
@@ -304,7 +378,7 @@ All four are real Blood. `scripts/blood-check.sh` runs them through the actual B
 
 Be clear-eyed about where a "proved" verdict comes from:
 
-- **The Blood compiler and runtime.** BloodProof proves your *source code*. It does not check the machine code Blood produces (Rattle does; BloodProof doesn't).
+- **The Blood compiler and runtime.** BloodProof proves your *source code*. It does not check the machine code Blood produces (Rattle does; BloodProof doesn't). Differential records test the toolchain on boundary cases, and build records say which toolchain built what, from which sources. Neither is a proof about your binary.
 - **Its own model of Blood's semantics.** Trapping arithmetic, truncating division and wrapping conversions were checked against Blood 0.0.28 and 0.0.30, but the model may be incomplete or go stale as Blood evolves.
 - **The Z3 solver**, as the proof engine, and **OpenSSL** for every hash and signature.
 - **The Blood compiler that builds BloodProof itself.** BloodProof is written in Blood, so a compiler bug could affect the verifier too.
@@ -352,12 +426,16 @@ The MIT licence allows it, but **please don't rely on it for anything important*
 
 ```
 package.blood     the Blood package: entry point, capabilities, toolchain pin
-src/              lexer, parser, verifier (vcgen, smt), interpreter, report,
-                  certificates, openssl (ML-DSA and hashes), CLI
-src/*_tests.blood verdicts, one test per rule, certificates, signing, soundness checks
+src/              the model: lexer, parser, vcgen (+ smt), interpreter; report
+                  evidence layers: verifier, proof, certificate, build,
+                  differential, receipt (+ evidence, signing, openssl)
+                  cli: orchestration only
+src/*_tests.blood verdicts, one test per rule, model pin, certificates, signing,
+                  receipts, soundness checks, differential (with an injected miscompile)
 examples/         four example programs + a signed certificate and its public key
+fixtures/         boundaries.blood: the compiled differential fixture
 scripts/          install-blood.sh (pinned Blood toolchain), blood-check.sh (examples on the real compiler)
-docs/DESIGN.md    semantics, soundness argument, crypto choices, limits
+docs/DESIGN.md    semantics, soundness argument, crypto choices, evidence layers, limits
 ```
 
 Run the tests with `blood test`.

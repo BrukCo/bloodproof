@@ -1,0 +1,56 @@
+// The vocabulary shared by BloodProof's evidence layers.
+//
+// BloodProof keeps its evidence in layers, each about one subject (see
+// docs/DESIGN.md, "Evidence layers"):
+//
+// | layer                  | subject                                 | record (module)                      |
+// |------------------------|-----------------------------------------|--------------------------------------|
+// | verifier and model     | BloodProof itself                       | VerifierIdentity (verifier.blood)    |
+// | source proof           | the source files, under the model       | ProofRecord (proof.blood)            |
+// | review                 | the certificate                         | ReviewRecord (certificate.blood)     |
+// | build                  | the artifact, its toolchain and flags   | BuildRecord (build.blood)            |
+// | model against compiler | a toolchain, its flags and a fixture    | differential record (differential.blood) |
+// | receipt                | binds the others by digest              | run receipt (receipt.blood)          |
+//
+// Every record states its own `claim` and `scope`: what it shows, and what
+// that covers. Records never reach across layers to claim for another. The
+// receipt only collects their claims, and refuses to be written when a record
+// it needs did not show what it must.
+namespace bloodproof
+
+/// A file and the digest of its exact bytes, as `alg:hex`.
+pub struct FileDigest {
+    path: str
+    digest: str
+}
+
+pub fn FileDigest.json(f: FileDigest) -> Json {
+    let e = jobj()
+    e.set("path", jstr(f.path))
+    e.set("digest", jstr(f.digest))
+    e
+}
+
+pub fn file_digest_from(j: Json) -> FileDigest { FileDigest { path: j.field_str("path"), digest: j.field_str("digest") } }
+
+/// Byte digests of files, in order, from one OpenSSL run.
+pub fn digest_files(alg: str, paths: [str]) -> Vec<FileDigest> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let hex = file_digests(alg, paths)?
+    let out: Vec<FileDigest> = Vec.new()
+    for k in 0..paths.len() { out.push(FileDigest { path: paths[k].clone(), digest: hex[k].clone() }) }
+    out
+}
+
+pub fn digest_file(alg: str, path: str) -> FileDigest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    digest_files(alg, [path.clone()])?[0].clone()
+}
+
+pub fn file_digests_json(files: [FileDigest]) -> Json {
+    let items: Vec<Json> = Vec.new()
+    for f in files { items.push(f.json()) }
+    Json.Arr { items }
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}

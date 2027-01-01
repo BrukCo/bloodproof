@@ -5,8 +5,9 @@
 // a private scratch directory:
 //
 // * fingerprints: `openssl dgst -sha512` or `-sha3-512`, one run per batch;
-// * signatures: ML-DSA (FIPS 204) through `openssl pkeyutl -rawin`, with the
-//   FIPS 204 context string `bloodproof-certificate/1`;
+// * signatures: ML-DSA (FIPS 204) through `openssl pkeyutl -rawin`, under the
+//   FIPS 204 context string the caller names (one per document kind, see
+//   signing.blood);
 // * keys: `openssl genpkey`, PKCS#8 PEM, encrypted with AES-256-CBC (PBKDF2)
 //   when BLOODPROOF_KEY_PASSPHRASE is set. The passphrase reaches OpenSSL as
 //   `env:BLOODPROOF_KEY_PASSPHRASE`, never on a command line.
@@ -67,13 +68,33 @@ pub fn digests(mut scratch: Scratch, alg: str, inputs: [str]) -> Vec<str> needs 
     out
 }
 
+/// Hex digests of files, byte for byte, in order, from one OpenSSL run.
+pub fn file_digests(alg: str, paths: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let out: Vec<str> = Vec.new()
+    if paths.is_empty() { return out }
+    let args: Vec<str> = ["dgst", hash_flag(alg), "-r"]
+    for path in paths {
+        if !(std.sys.Fs.exists(path) catch { _ => false }) { fail ToolError { message: "$path: no such file" } }
+        args.push(path.clone())
+    }
+    let r = openssl(args)?
+    if r.code != 0 { fail ToolError { message: "openssl dgst failed: ${first_line(r.stderr)}" } }
+    for line in r.stdout.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        let sp = l.find(" ") catch { _ => l.len() }
+        out.push("$alg:${l[0..sp]}")
+    }
+    if out.len() != paths.len() { fail ToolError { message: "openssl dgst gave ${out.len()} digest(s) for ${paths.len()} file(s)" } }
+    out
+}
+
 // ---- keys -------------------------------------------------------------------------
 
 pub fn sig_algorithms() -> Vec<str> { ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] }
 
 pub fn default_sig_alg() -> str { "ML-DSA-65" }
 
-pub fn sig_context() -> str { "bloodproof-certificate/1" }
 
 /// A public key: its algorithm, its raw bytes and their SHA-512 key id.
 pub struct PublicKey {
@@ -206,22 +227,22 @@ pub fn keygen(mut scratch: Scratch, private_path: str, public_path: str, alg: st
     load_public(mut scratch, public_path)?.key_id
 }
 
-/// Sign `message` with a private key; returns the raw signature.
-pub fn sign_bytes(mut scratch: Scratch, key_path: str, message: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+/// Sign `message` with a private key under a FIPS 204 context string; returns the raw signature.
+pub fn sign_bytes(mut scratch: Scratch, key_path: str, message: str, context: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     let msg = scratch.file("msg")
     let sig = scratch.file("sig")
     write_file(msg, message)?
-    let r = openssl(["pkeyutl", "-sign", "-inkey", key_path.clone(), "-passin", passin(), "-rawin", "-in", msg.clone(), "-out", sig.clone(), "-pkeyopt", "context-string:${sig_context()}"])?
+    let r = openssl(["pkeyutl", "-sign", "-inkey", key_path.clone(), "-passin", passin(), "-rawin", "-in", msg.clone(), "-out", sig.clone(), "-pkeyopt", "context-string:$context"])?
     if r.code != 0 { fail ToolError { message: "openssl could not sign with $key_path (${first_line(r.stderr)})" } }
     read_bytes(sig)?
 }
 
-/// Does `signature` verify over `message` under the public key at `key_path`?
-pub fn verify_bytes(mut scratch: Scratch, key_path: str, message: str, signature: [u8]) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+/// Does `signature` verify over `message`, under the public key at `key_path` and the context string?
+pub fn verify_bytes(mut scratch: Scratch, key_path: str, message: str, signature: [u8], context: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     let msg = scratch.file("msg")
     let sig = scratch.file("sig")
     write_file(msg, message)?
     write_bytes(sig, signature)?
-    let r = openssl(["pkeyutl", "-verify", "-pubin", "-inkey", key_path.clone(), "-rawin", "-in", msg.clone(), "-sigfile", sig.clone(), "-pkeyopt", "context-string:${sig_context()}"])?
+    let r = openssl(["pkeyutl", "-verify", "-pubin", "-inkey", key_path.clone(), "-rawin", "-in", msg.clone(), "-sigfile", sig.clone(), "-pkeyopt", "context-string:$context"])?
     r.code == 0
 }

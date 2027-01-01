@@ -1,4 +1,8 @@
-// Command line: prove, certify, check, gate, keygen, verify-cert.
+// Command line: prove, certify, check, gate, differential, keygen, verify-cert, verify-receipt.
+//
+// The CLI only orchestrates. Each evidence layer builds its own record in its
+// own module (verifier, proof, certificate, build, differential), and the
+// receipt module binds them; see docs/DESIGN.md, "Evidence layers".
 //
 // Exit status: 0 when every definition has its proof (and the certificate
 // matches), 1 when something is refused, 2 for usage errors or a missing tool.
@@ -18,6 +22,15 @@ pub struct Options {
     trust: Vec<str>
     alg: str
     command: Vec<str>
+    cert_given: bool
+    receipt: str
+    artifact: str
+    differential: str
+    profiles: Vec<str>
+    record: str
+    build_dir: str
+    require_complete: bool
+    require_compiled: bool
 }
 
 priv fn usage() -> str {
@@ -33,12 +46,29 @@ commands:
                          --sign KEY (ML-DSA private key, PEM)  --no-replay  --strict  --timeout MS
   check FILE...        re-prove and compare with a certificate (CI gate)
                          --cert PATH  --trust KEY.pub (repeatable)  --strict  --timeout MS
-  gate FILE... -- CMD  run CMD only if `check` passes
-                         same options as check
+                         --receipt PATH  write a run receipt  (--sign KEY signs it)
+  gate FILE... -- CMD  run CMD only if `check` passes; a `blood build` must compile only
+                       checked sources
+                         same options as check, and:
+                         --build-dir DIR  run CMD in DIR (default: here)
+                         --artifact PATH  the built file (default: the `-o` of a blood build)
+                         --differential RECORD  require a differential record that matches
+                                                the build's toolchain and flags
+  differential FIXTURE build a fixture with the real Blood compiler and compare every
+                       boundary case with BloodProof's interpreter
+                         --profile dev|release|default|opt0..opt3|opts|optz (repeatable;
+                         dev and release by default)
+                         --record PATH  write the differential record  (--sign KEY signs it)
+                         --json  print the record
   keygen PRIVATE PUBLIC
                        create an ML-DSA key pair (--alg ML-DSA-44|ML-DSA-65|ML-DSA-87)
   verify-cert          verify a certificate's signature only
                          --cert PATH  --trust KEY.pub (repeatable)
+  verify-receipt       check a run receipt: its signature, and that the given files are the
+                       ones it records
+                         --receipt PATH  --trust KEY.pub  [FILE...]  --cert PATH
+                         --artifact PATH  --differential RECORD
+                         --require-complete  --require-compiled
 
   --version            print the version, the solver and OpenSSL
 "
@@ -63,6 +93,15 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
         trust: Vec.new(),
         alg: default_sig_alg(),
         command: Vec.new(),
+        cert_given: false,
+        receipt: "",
+        artifact: "",
+        differential: "",
+        profiles: Vec.new(),
+        record: "",
+        build_dir: "",
+        require_complete: false,
+        require_compiled: false,
     }
     let i = 0u64
     let n = args.len()
@@ -73,7 +112,7 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
             for k in i + 1..n { o.command.push(args[k].clone()) }
             break
         }
-        let takes_value = a == "--timeout" || a == "-o" || a == "--output" || a == "--hash" || a == "--sign" || a == "--cert" || a == "--trust" || a == "--alg"
+        let takes_value = a == "--timeout" || a == "-o" || a == "--output" || a == "--hash" || a == "--sign" || a == "--cert" || a == "--trust" || a == "--alg" || a == "--receipt" || a == "--artifact" || a == "--differential" || a == "--profile" || a == "--record" || a == "--build-dir"
         if takes_value {
             if i + 1 >= n { fail UsageError { message: "$a needs a value" } }
             let v = args[i + 1].clone()
@@ -88,8 +127,22 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
                 o.sign = v
             } else if a == "--cert" {
                 o.cert = v
+                o.cert_given = true
             } else if a == "--trust" {
                 o.trust.push(v)
+            } else if a == "--receipt" {
+                o.receipt = v
+            } else if a == "--artifact" {
+                o.artifact = v
+            } else if a == "--differential" {
+                o.differential = v
+            } else if a == "--record" {
+                o.record = v
+            } else if a == "--build-dir" {
+                o.build_dir = v
+            } else if a == "--profile" {
+                if profile_named(v).is_none() { fail UsageError { message: "--profile is one of ${profile_names()}, not `$v`" } }
+                o.profiles.push(v)
             } else {
                 if !sig_algorithms().contains(v) { fail UsageError { message: "--alg is one of ML-DSA-44, ML-DSA-65, ML-DSA-87, not `$v`" } }
                 o.alg = v
@@ -103,6 +156,10 @@ pub fn parse_args(args: [str]) -> Options fails { UsageError } {
             o.json = true
         } else if a == "--no-replay" {
             o.replay = false
+        } else if a == "--require-compiled" {
+            o.require_compiled = true
+        } else if a == "--require-complete" {
+            o.require_complete = true
         } else if a.starts_with("-") && a != "-" && o.cmd != "" {
             fail UsageError { message: "unknown option `$a`" }
         } else if o.cmd.is_empty() {
@@ -212,46 +269,44 @@ priv fn cmd_certify(o: Options, mut out: str) -> u8 needs { std.sys.Process, std
     0u8
 }
 
-/// Verify the signature if trusted keys were given.
-priv fn signature_line(mut scratch: Scratch, cert: Json, trust: [str]) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    if trust.is_empty() {
-        if cert.has("signature") { return (true, "signature present, not verified (pass --trust <key.pub> to require it)") }
-        return (true, "unsigned")
-    }
-    let kid = verify_cert(mut scratch, cert, trust) catch {
-        SignatureError { message } => { return (false, "signature rejected: $message") }
-    }
-    let alg = (cert.get("signature") ?? jobj()).field_str("alg")
-    (true, "signature valid: $alg by trusted key ${short_id(kid)}")
+priv struct CheckOutcome {
+    ok: bool
+    alg: str
+    run: Option<Run>
+    lines: Vec<CheckLine>
+    sig: SigStatus
 }
 
-priv fn run_check(o: Options, mut out: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn refused_check(o: Options) -> CheckOutcome {
+    CheckOutcome { ok: false, alg: o.hash.clone(), run: .None, lines: Vec.new(), sig: SigStatus { ok: false, state: "", key_id: "", message: "" } }
+}
+
+priv fn run_check(o: Options, mut out: str) -> CheckOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let cert = load_cert(o.cert) catch {
         ToolError { message } => {
             out.push("bloodproof: $message\n")
-            return false
+            return refused_check(o)
         }
     }
-    let scratch = Scratch.open() catch {
-        ToolError { message } => {
-            out.push("bloodproof: $message\n")
-            return false
-        }
-    }
-    let (sig_ok, sig_msg) = signature_line(mut scratch, cert, o.trust)
-    let .Some(run) = prove_files(o, mut out) else {
-        scratch.close()
-        return false
-    }
+    let sig = signature_status(cert, o.trust, certificate_context(), "certificate")
+    let .Some(run) = prove_files(o, mut out) else { return refused_check(o) }
     let alg = cert.field_str("hash")
-    let prints = fingerprints(mut scratch, alg, run.p, run.results) catch {
+    let prints = try {
+        let scratch = Scratch.open()?
+        let r = try { fingerprints(mut scratch, alg, run.p, run.results)? } catch {
+            ToolError { message } => {
+                scratch.close()
+                fail ToolError { message: message.clone() }
+            }
+        }
+        scratch.close()
+        r
+    } catch {
         ToolError { message } => {
-            scratch.close()
             out.push("bloodproof: $message\n")
-            return false
+            return refused_check(o)
         }
     }
-    scratch.close()
     let lines = check_cert(run.p, run.results, prints, cert, !o.strict)
     let width = 10u64
     if !lines.is_empty() {
@@ -259,19 +314,66 @@ priv fn run_check(o: Options, mut out: str) -> bool needs { std.sys.Process, std
         for l in lines { width = std.num.max(width, std.text.char_count(l.qualname)) }
     }
     out.push("BloodProof check against ${o.cert} ($alg, certified by ${cert.field_str("tool")})\n")
-    out.push("  ${if sig_ok { "✓" } else { "✗" }} $sig_msg\n\n")
-    let ok = sig_ok
+    out.push("  ${if sig.ok { "✓" } else { "✗" }} ${sig.message}\n\n")
+    let ok = sig.ok
     for l in lines {
         out.push("  ${if l.ok { "✓" } else { "✗" }} ${pad(l.qualname, width)}  ${l.message}\n")
         if !l.ok { ok = false }
     }
     out.push("\n")
     out.push(if ok { "Every definition has its proof, and the certificate matches.\n" } else { "Check failed.\n" })
-    ok
+    CheckOutcome { ok, alg, run: .Some(run), lines, sig }
+}
+
+/// The proof and review records of a passed check.
+priv fn check_records(o: Options, c: CheckOutcome) -> (ProofRecord, ReviewRecord) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let .Some(run) = c.run else { fail ToolError { message: "the check did not run" } }
+    let proof = proof_record(c.alg, o.files, run.p, run.results, o.strict)?
+    let review = ReviewRecord { cert: digest_file(c.alg, o.cert)?, signature: c.sig.state.clone(), key_id: c.sig.key_id.clone(), lines: c.lines.clone() }
+    (proof, review)
+}
+
+/// Issue the receipt and say what it claims; false (and nothing written) when it cannot be issued.
+priv fn write_receipt_for(o: Options, inputs: ReceiptInputs, mut out: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let receipt = issue_receipt(o.receipt, inputs, o.sign) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message. ${o.receipt} was not written.\n")
+            return false
+        }
+    }
+    let signed_by = if receipt.get("signature") is .Some(sig) { ", signed ${sig.field_str("alg")} by ${short_id(sig.field_str("key_id"))}" } else { "" }
+    out.push("Receipt written: ${o.receipt}$signed_by\n")
+    out.push("  claims: ${claims_line(receipt.get("claims") ?? jobj())}\n")
+    true
+}
+
+priv fn receipt_usage(o: Options, mut out: str) -> bool {
+    if !o.sign.is_empty() && o.receipt.is_empty() {
+        out.push("bloodproof ${o.cmd}: --sign signs the run receipt; give --receipt PATH too\n")
+        return false
+    }
+    true
 }
 
 priv fn cmd_check(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if run_check(o, mut out) { 0u8 } else { 1u8 }
+    if !receipt_usage(o, mut out) { return 2u8 }
+    if !o.differential.is_empty() || !o.artifact.is_empty() || !o.build_dir.is_empty() {
+        out.push("bloodproof check: --differential, --artifact and --build-dir describe a build; use `gate ... -- <build command>`\n")
+        return 2u8
+    }
+    let c = run_check(o, mut out)
+    if !c.ok { return 1u8 }
+    if o.receipt.is_empty() { return 0u8 }
+    let made = try {
+        let (proof, review) = check_records(o, c)?
+        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, review, build: .None, compiled: .None }
+    } catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message. ${o.receipt} was not written.\n")
+            return 1u8
+        }
+    }
+    if write_receipt_for(o, made, mut out) { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_keygen(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -295,7 +397,8 @@ priv fn cmd_keygen(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.
             return 1u8
         }
     }
-    let enc = if has_passphrase() { "encrypted with $${passphrase_env()}" } else { "NOT encrypted (set $${passphrase_env()} to encrypt it)" }
+    // `$$` is a literal `$`; the interpolation follows it.
+    let enc = if has_passphrase() { "encrypted with $$${passphrase_env()}" } else { "NOT encrypted (set $$${passphrase_env()} to encrypt it)" }
     out.push("${o.alg} key pair written: ${o.files[0]} (mode 0600, $enc) and ${o.files[1]}\n")
     out.push("key id $kid\n")
     out.push("Keep the private key out of version control; commit the public key.\n")
@@ -309,16 +412,26 @@ priv fn cmd_verify_cert(o: Options, mut out: str) -> u8 needs { std.sys.Process,
             return 1u8
         }
     }
-    let scratch = Scratch.open() catch {
-        ToolError { message } => {
-            out.push("bloodproof: $message\n")
-            return 1u8
-        }
-    }
-    let (ok, msg) = signature_line(mut scratch, cert, o.trust)
-    scratch.close()
-    out.push("${o.cert}: $msg\n")
-    if ok { 0u8 } else { 1u8 }
+    let sig = signature_status(cert, o.trust, certificate_context(), "certificate")
+    out.push("${o.cert}: ${sig.message}\n")
+    if sig.ok { 0u8 } else { 1u8 }
+}
+
+/// Resolve a path the build command names against the build directory.
+priv fn in_build_dir(o: Options, path: str) -> str {
+    if o.build_dir.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(o.build_dir, path) }
+}
+
+/// The compiled-behaviour evidence a gate cites, checked against the build
+/// before anything runs; or why the record does not speak for this build.
+priv fn cite_differential(o: Options, spec: BuildSpec, tc: Toolchain, alg: str) -> CompiledEvidence needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if !spec.is_blood { fail ToolError { message: "--differential needs a `blood build` command: the record must match its flags" } }
+    let record = load_differential(o.differential)?
+    let sig = signature_status(record, o.trust, differential_context(), "differential record")
+    if !sig.ok { fail ToolError { message: "${o.differential}: ${sig.message}" } }
+    let m = match_record(record, tc, spec.codegen_flags, model_revision())
+    if !m.ok { fail ToolError { message: "${o.differential} does not speak for this build: ${m.reason}" } }
+    CompiledEvidence { record: digest_file(alg, o.differential)?, signature: sig.state.clone(), key_id: sig.key_id.clone(), profile: m.profile.clone(), subject: record.get("subject") ?? jobj() }
 }
 
 priv fn cmd_gate(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
@@ -326,18 +439,52 @@ priv fn cmd_gate(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sy
         out.push("bloodproof gate: give the build command after `--`\n")
         return 2u8
     }
+    if !receipt_usage(o, mut out) { return 2u8 }
+    let spec = parse_build_command(o.command)
+    let artifact = if o.artifact.is_empty() { if spec.output.is_empty() { "" } else { in_build_dir(o, spec.output) } } else { o.artifact.clone() }
+    if !o.receipt.is_empty() && artifact.is_empty() {
+        out.push("bloodproof gate: give --artifact PATH (or `-o PATH` in the blood build command), so the receipt can record what was built\n")
+        return 2u8
+    }
     let shown = std.text.join(o.command.clone(), " ")
-    if !run_check(o, mut out) {
+    // Source proof and review.
+    let c = run_check(o, mut out)
+    if !c.ok {
         out.push("Build refused: $shown was not run.\n")
         return 1u8
     }
+    // Everything the build will rest on is settled before it runs: the proof
+    // and review records, the sources it compiles, and any compiled evidence.
+    let tc = current_toolchain()
+    let settled = try {
+        let (proof, review) = check_records(o, c)?
+        let sources = build_sources(o.build_dir, spec, c.alg, proof)?
+        let compiled: Option<CompiledEvidence> = if o.differential.is_empty() { .None } else { .Some(cite_differential(o, spec, tc, c.alg)?) }
+        (proof, review, sources, compiled)
+    } catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\nBuild refused: $shown was not run.\n")
+            return 1u8
+        }
+    }
+    let (proof, review, sources, compiled) = settled
+    let unchecked = sources.unchecked()
+    if !unchecked.is_empty() {
+        out.push("The build compiles sources that were not checked:\n")
+        for f in unchecked { out.push("  ✗ $f\n") }
+        out.push("Give them to the check (trusted definitions are fine). Build refused: $shown was not run.\n")
+        return 1u8
+    }
+    if compiled is .Some(ce) { out.push("Compiled behaviour: ${o.differential} matches this toolchain and flags (profile ${ce.profile}).\n") }
+    if !sources.determined { out.push("Build sources: ${sources.claim()}.\n") }
     out.push("Running: $shown\n")
     flush(mut out)
     let cmd = std.sys.command(o.command[0])
     for k in 1..o.command.len() { cmd.args.push(o.command[k].clone()) }
+    if !o.build_dir.is_empty() { std.sys.in_dir(mut cmd, o.build_dir) }
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
-    try {
+    let code = try {
         let r = std.sys.Process.run(cmd)?
         exit_status(r.status)
     } catch {
@@ -347,6 +494,101 @@ priv fn cmd_gate(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sy
             127u8
         }
     }
+    if code != 0 {
+        if !o.receipt.is_empty() { out.push("The build failed (exit $code): ${o.receipt} was not written.\n") }
+        return code
+    }
+    if o.receipt.is_empty() { return 0u8 }
+    let made = try {
+        let build = BuildRecord { dir: o.build_dir.clone(), command: o.command.clone(), exit: code, spec, toolchain: tc, sources, artifact: digest_file(c.alg, artifact)? }
+        ReceiptInputs { alg: c.alg.clone(), verifier: verifier_identity(c.alg)?, proof, review, build: .Some(build), compiled }
+    } catch {
+        ToolError { message } => {
+            out.push("bloodproof: the build passed, but $message. ${o.receipt} was not written.\n")
+            return 1u8
+        }
+    }
+    if write_receipt_for(o, made, mut out) { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_differential(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if o.files.len() != 1 {
+        out.push("bloodproof differential: give one fixture file (for example fixtures/boundaries.blood)\n")
+        return 2u8
+    }
+    if !o.sign.is_empty() && o.record.is_empty() {
+        out.push("bloodproof differential: --sign signs the differential record; give --record PATH too\n")
+        return 2u8
+    }
+    let names = if o.profiles.is_empty() { ["dev", "release"].to_vec() } else { o.profiles.clone() }
+    let profiles: Vec<Profile> = Vec.new()
+    for n in names { if profile_named(n) is .Some(p) { profiles.push(p) } }
+    let f = load_fixture(o.files[0]) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 2u8
+        }
+    }
+    let dr = run_differential(f, profiles) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 2u8
+        }
+    }
+    if !o.json { out.push(diff_text(f, dr)) }
+    if o.json || !o.record.is_empty() {
+        let made = try {
+            let record = differential_record(o.hash, f, digest_file(o.hash, f.path)?.digest, dr, verifier_identity(o.hash)?)
+            if !o.sign.is_empty() { record = sign_doc_once(record, o.sign, differential_context())? }
+            if !o.record.is_empty() { write_differential(o.record, record)? }
+            record
+        } catch {
+            ToolError { message } => {
+                out.push("bloodproof: $message\n")
+                return 2u8
+            }
+        }
+        if o.json {
+            out.push(made.pretty())
+            out.push("\n")
+        } else {
+            out.push("Differential record written: ${o.record}\n")
+        }
+    }
+    if dr.ok() { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_verify_receipt(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if o.receipt.is_empty() {
+        out.push("bloodproof verify-receipt: give --receipt PATH\n")
+        return 2u8
+    }
+    let receipt = load_receipt(o.receipt) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 1u8
+        }
+    }
+    let q = ReceiptQuery {
+        trust: o.trust.clone(),
+        files: o.files.clone(),
+        cert: if o.cert_given { o.cert.clone() } else { "" },
+        artifact: o.artifact.clone(),
+        differential: o.differential.clone(),
+        require_complete: o.require_complete,
+        require_compiled: o.require_compiled,
+    }
+    let findings = receipt_findings(receipt, q)
+    let v = receipt.get("verifier") ?? jobj()
+    out.push("BloodProof receipt ${o.receipt} (${v.field_str("tool")}, model ${v.field_str("model")}, ${v.field_str("solver")}, created ${receipt.field_str("created")})\n")
+    let ok = true
+    for f in findings {
+        out.push("  ${if f.ok { "✓" } else { "✗" }} ${f.message}\n")
+        if !f.ok { ok = false }
+    }
+    out.push("\n")
+    out.push(if ok { "The receipt holds.\n" } else { "The receipt does not hold.\n" })
+    if ok { 0u8 } else { 1u8 }
 }
 
 priv fn exit_status(e: std.sys.Exit) -> u8 {
@@ -383,6 +625,8 @@ pub fn run_cli(args: [str], mut out: str) -> u8 needs { std.sys.Process, std.sys
         "gate" => cmd_gate(o, mut out),
         "keygen" => cmd_keygen(o, mut out),
         "verify-cert" => cmd_verify_cert(o, mut out),
+        "differential" => cmd_differential(o, mut out),
+        "verify-receipt" => cmd_verify_receipt(o, mut out),
         "--version" => {
             out.push(version_text())
             0u8

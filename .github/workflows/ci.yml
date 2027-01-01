@@ -25,3 +25,14 @@ jobs:
       - run: bin/bloodproof check examples/ledger.blood --cert examples/ledger.cert.json --trust examples/ledger.pub.pem
       # The teaching examples must keep being refused.
       - run: "! bin/bloodproof prove examples/requires_gap.blood examples/traps.blood examples/termination.blood --no-replay"
+      # Model against compiler: measure this toolchain on the boundary fixture, as a differential record.
+      - run: bin/bloodproof differential fixtures/boundaries.blood --profile dev --profile release --record differential.json
+      # A run receipt for the certified example, checked the way a downstream job would.
+      - run: bin/bloodproof check examples/ledger.blood --cert examples/ledger.cert.json --trust examples/ledger.pub.pem --receipt ledger.receipt.json
+      - run: bin/bloodproof verify-receipt --receipt ledger.receipt.json examples/ledger.blood --cert examples/ledger.cert.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodproof-evidence
+          path: |
+            differential.json
+            ledger.receipt.json

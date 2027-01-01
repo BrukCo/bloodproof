@@ -1,0 +1,208 @@
+// The receipt layer: one run's evidence, bound together by digest.
+//
+// A run receipt holds no evidence of its own. It binds the records the other
+// layers produced for one run (see docs/DESIGN.md, "Evidence layers"):
+//
+// * `verifier`: which BloodProof, under which model revision;
+// * `source_proof`: the exact source files and what was proved about them;
+// * `review`: the certificate the run was compared with, by its exact bytes;
+// * `build` (gate only): the command, toolchain, flags, the compiled sources
+//   and the artifact's bytes;
+// * `compiled_behavior` (gate only, when cited): the differential record
+//   that matches the build's toolchain and flags, by digest.
+//
+// Its `claims` are not written by hand: each is the `claim` of one record. And
+// a receipt cannot be issued from a record that did not show what it must: a
+// refused proof, an unmatched certificate, a build that compiles unchecked
+// sources. So a receipt never claims more than its records show, whatever
+// the caller does.
+//
+// An unchanged `review.certificate.digest` across receipts means the same
+// reviewed contracts. A new `source_proof` or `build.artifact` digest means a
+// new build, and the receipt says no proof covers it.
+namespace bloodproof
+
+pub fn receipt_format() -> str { "bloodproof-receipt/1" }
+
+/// Everything a receipt binds.
+pub struct ReceiptInputs {
+    alg: str
+    verifier: VerifierIdentity
+    proof: ProofRecord
+    review: ReviewRecord
+    build: Option<BuildRecord>
+    compiled: Option<CompiledEvidence>
+}
+
+/// Variables a CI system sets about the run, when present (GitHub Actions).
+pub fn ci_context() -> Json needs { std.sys.Env } {
+    if (std.sys.Env.var_non_empty("GITHUB_ACTIONS") ?? "") != "true" { return Json.Null }
+    let j = jobj()
+    j.set("provider", jstr("github-actions"))
+    for pair in [("repository", "GITHUB_REPOSITORY"), ("sha", "GITHUB_SHA"), ("ref", "GITHUB_REF"), ("workflow", "GITHUB_WORKFLOW"), ("run_id", "GITHUB_RUN_ID"), ("run_attempt", "GITHUB_RUN_ATTEMPT")] {
+        if std.sys.Env.var_non_empty(pair.1) is .Some(v) { j.set(pair.0, jstr(v)) }
+    }
+    j
+}
+
+/// The receipt for a run, or why the records do not allow one.
+pub fn build_receipt(r: ReceiptInputs, created: str, ci: Json) -> Json fails { ToolError } {
+    if !r.proof.ok() { fail ToolError { message: "no receipt for a run whose source proof was ${r.proof.claim()}" } }
+    if !r.review.ok() { fail ToolError { message: "no receipt for a run whose certificate was ${r.review.claim()}" } }
+    let claims = jobj()
+    claims.set("source_proof", jstr(r.proof.claim()))
+    claims.set("certificate", jstr(r.review.claim()))
+    claims.set("certificate_signature", jstr(r.review.signature))
+    if r.build is .Some(b) {
+        if !b.ok() {
+            let unchecked = b.sources.unchecked()
+            let why = if !unchecked.is_empty() { "compiles sources that were not checked: ${std.text.join(unchecked, ", ")}" } else if b.exit != 0 { "failed with exit ${b.exit}" } else { "has no artifact" }
+            fail ToolError { message: "no receipt for a build that $why" }
+        }
+        claims.set("build", jstr(b.claim()))
+        claims.set("build_sources", jstr(b.sources.claim()))
+    } else {
+        claims.set("build", jstr("none"))
+        claims.set("build_sources", jstr("none"))
+    }
+    if r.compiled is .Some(c) {
+        if r.build.is_none() { fail ToolError { message: "compiled-behaviour evidence needs a build to be about" } }
+        claims.set("compiled_behavior", jstr(c.claim()))
+    } else {
+        claims.set("compiled_behavior", jstr("not checked"))
+    }
+    let j = jobj()
+    j.set("format", jstr(receipt_format()))
+    j.set("created", jstr(created))
+    j.set("hash", jstr(r.alg))
+    j.set("claims", claims)
+    j.set("verifier", r.verifier.json())
+    j.set("source_proof", r.proof.json())
+    j.set("review", r.review.json())
+    j.set("build", if r.build is .Some(b) { b.json() } else { Json.Null })
+    j.set("compiled_behavior", if r.compiled is .Some(c) { c.json() } else { Json.Null })
+    if !(ci is .Null) { j.set("ci", ci.clone()) }
+    j
+}
+
+/// Build, optionally sign, and write a receipt; returns it as written.
+pub fn issue_receipt(path: str, r: ReceiptInputs, sign_key: str) -> Json needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let receipt = build_receipt(r, now_rfc3339(), ci_context())?
+    if !sign_key.is_empty() { receipt = sign_doc_once(receipt, sign_key, receipt_context())? }
+    let text = receipt.pretty()
+    text.push("\n")
+    write_file(path, text)?
+    receipt
+}
+
+pub fn load_receipt(path: str) -> Json needs { std.sys.Fs } fails { ToolError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ToolError { message: "$path: cannot read the receipt" } }
+    let r = parse_json(text) catch { _ => fail ToolError { message: "$path: not valid JSON" } }
+    if r.field_str("format") != receipt_format() { fail ToolError { message: "$path: not a ${receipt_format()} file" } }
+    if !is_hash(r.field_str("hash")) { fail ToolError { message: "$path: unknown hash algorithm `${r.field_str("hash")}`" } }
+    r
+}
+
+pub fn claims_line(claims: Json) -> str {
+    "source proof: ${claims.field_str("source_proof")} · certificate: ${claims.field_str("certificate")} · build: ${claims.field_str("build")} · build sources: ${claims.field_str("build_sources")} · compiled behaviour: ${claims.field_str("compiled_behavior")}"
+}
+
+// ---- verifying a receipt downstream -------------------------------------------------------
+
+/// What a downstream job asks a receipt to show.
+pub struct ReceiptQuery {
+    trust: Vec<str>
+    files: Vec<str>
+    cert: str
+    artifact: str
+    differential: str
+    require_complete: bool
+    require_compiled: bool
+}
+
+pub struct Finding {
+    ok: bool
+    message: str
+}
+
+priv fn finding(ok: bool, message: str) -> Finding { Finding { ok, message: message.clone() } }
+
+priv fn section(receipt: Json, name: str) -> Json { receipt.get(name) ?? Json.Null }
+
+priv fn recorded_sources(receipt: Json) -> Vec<FileDigest> {
+    let out: Vec<FileDigest> = Vec.new()
+    if section(receipt, "source_proof").get("sources") is .Some(s) {
+        if s is .Arr { items } { for e in items { out.push(file_digest_from(e)) } }
+    }
+    out
+}
+
+/// Compare a file on disk with the digest a receipt records for it.
+priv fn same_bytes(alg: str, path: str, recorded: str, what: str, mut out: Vec<Finding>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let now = digest_file(alg, path)?
+    if recorded.is_empty() {
+        out.push(finding(false, "$path: the receipt records no $what"))
+    } else if now.digest == recorded {
+        out.push(finding(true, "$path: the $what the receipt records"))
+    } else {
+        out.push(finding(false, "$path: not the $what the receipt records"))
+    }
+}
+
+/// Everything `verify-receipt` checks, in order.
+pub fn receipt_findings(receipt: Json, q: ReceiptQuery) -> Vec<Finding> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let alg = receipt.field_str("hash")
+    let out: Vec<Finding> = Vec.new()
+    let sig = signature_status(receipt, q.trust, receipt_context(), "receipt")
+    out.push(finding(sig.ok, sig.message))
+    let claims = receipt.get("claims") ?? jobj()
+    let held = claims.field_str("source_proof") == "proved" && claims.field_str("certificate") == "matched"
+    out.push(finding(held, "claims: ${claims_line(claims)}"))
+    let checked = try {
+        if !q.files.is_empty() {
+            let recorded = recorded_sources(receipt)
+            let now = digest_files(alg, q.files)?
+            let given: Vec<str> = Vec.new()
+            for f in now {
+                given.push(std.path.normalize(f.path))
+                let rec = ""
+                for r in recorded { if std.path.normalize(r.path) == std.path.normalize(f.path) { rec = r.digest.clone() } }
+                if rec.is_empty() {
+                    out.push(finding(false, "${f.path}: not among the proved sources"))
+                } else if rec != f.digest {
+                    out.push(finding(false, "${f.path}: changed since the receipt was written"))
+                } else {
+                    out.push(finding(true, "${f.path}: the same bytes that were proved"))
+                }
+            }
+            for r in recorded {
+                if !given.contains(std.path.normalize(r.path)) { out.push(finding(false, "${r.path}: proved in the receipt's run, but not given")) }
+            }
+        }
+        if !q.cert.is_empty() {
+            same_bytes(alg, q.cert, (section(receipt, "review").get("certificate") ?? jobj()).field_str("digest"), "certificate", mut out)?
+        }
+        if !q.artifact.is_empty() {
+            same_bytes(alg, q.artifact, (section(receipt, "build").get("artifact") ?? jobj()).field_str("digest"), "artifact", mut out)?
+        }
+        if !q.differential.is_empty() {
+            same_bytes(alg, q.differential, (section(receipt, "compiled_behavior").get("record") ?? jobj()).field_str("digest"), "differential record", mut out)?
+        }
+        true
+    } catch {
+        ToolError { message } => {
+            out.push(finding(false, message))
+            false
+        }
+    }
+    if !checked { return out }
+    if q.require_complete {
+        let bs = claims.field_str("build_sources")
+        out.push(finding(bs == "every compiled source was checked", "build sources: $bs (--require-complete)"))
+    }
+    if q.require_compiled {
+        let cb = claims.field_str("compiled_behavior")
+        out.push(finding(cb == "differential record matches this toolchain and flags", "compiled behaviour: $cb (--require-compiled)"))
+    }
+    out
+}

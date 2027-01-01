@@ -11,7 +11,8 @@
 // * a trusted definition has no proof, so it is pinned by its whole source.
 //   Any edit to it must be reviewed again.
 //
-// Fingerprints use SHA-512 by default (SHA3-512 on request), computed by
+// This is the review layer of BloodProof's evidence (see docs/DESIGN.md,
+// "Evidence layers"). Fingerprints use SHA-512 by default (SHA3-512 on request), computed by
 // OpenSSL. The algorithm is recorded in the certificate, so it can change
 // without a format break. Fingerprints prove integrity against accidental
 // drift, not authenticity: anyone who can edit the code can also rewrite the
@@ -20,8 +21,6 @@
 namespace bloodproof
 
 pub fn cert_format() -> str { "bloodproof-certificate/1" }
-
-pub fn tool_version() -> str { "0.1.0" }
 
 pub fn default_hash() -> str { "sha512" }
 
@@ -120,10 +119,14 @@ pub fn load_cert(path: str) -> Json needs { std.sys.Fs } fails { ToolError } {
 pub struct CheckLine {
     qualname: str
     ok: bool
+    /// A stable code for receipts: contract-match, body-changed, trusted-source-match, or a failure code.
+    status: str
     message: str
 }
 
-priv fn line(q: str, ok: bool, message: str) -> CheckLine { CheckLine { qualname: q.clone(), ok, message: message.clone() } }
+priv fn line(q: str, ok: bool, status: str, message: str) -> CheckLine {
+    CheckLine { qualname: q.clone(), ok, status: status.clone(), message: message.clone() }
+}
 
 /// Compare a fresh proof run with a certificate.
 pub fn check_cert(p: Program, results: [DefResult], prints: [Prints], cert: Json, allow_trusted: bool) -> Vec<CheckLine> {
@@ -135,90 +138,85 @@ pub fn check_cert(p: Program, results: [DefResult], prints: [Prints], cert: Json
         let q = p.defs[r.di].qualname.clone()
         seen.push(q.clone())
         let .Some(entry) = entries.get(q) else {
-            out.push(line(q, false, "no certificate entry: ${r.verdict}, never certified"))
+            out.push(line(q, false, "never-certified", "no certificate entry: ${r.verdict}, never certified"))
             continue
         }
         let certified = entry.field_str("verdict")
         if r.verdict == "trusted" {
             if !allow_trusted {
-                out.push(line(q, false, "trusted, and --strict forbids trusted definitions"))
+                out.push(line(q, false, "strict-trusted", "trusted, and --strict forbids trusted definitions"))
             } else if certified != "trusted" {
-                out.push(line(q, false, "now trusted, but certified as $certified"))
+                out.push(line(q, false, "verdict-changed", "now trusted, but certified as $certified"))
             } else if entry.field_str("source") != prints[k].source {
-                out.push(line(q, false, "trusted, and its source changed since it was reviewed"))
+                out.push(line(q, false, "trusted-source-changed", "trusted, and its source changed since it was reviewed"))
             } else {
-                out.push(line(q, true, "trusted, source unchanged since review (${r.reason})"))
+                out.push(line(q, true, "trusted-source-match", "trusted, source unchanged since review (${r.reason})"))
             }
             continue
         }
         if r.verdict != "proved" {
-            out.push(line(q, false, "${r.verdict}: the proof no longer goes through"))
+            out.push(line(q, false, "proof-failed", "${r.verdict}: the proof no longer goes through"))
         } else if entry.field_str("contract") != prints[k].contract {
-            out.push(line(q, false, "proved, but its contract changed since it was certified"))
+            out.push(line(q, false, "contract-changed", "proved, but its contract changed since it was certified"))
         } else if entry.field_str("source") != prints[k].source {
-            out.push(line(q, true, "proved; body changed since certified, contract unchanged"))
+            out.push(line(q, true, "body-changed", "proved; body changed since certified, contract unchanged"))
         } else {
-            out.push(line(q, true, "proved, contract matches the certificate"))
+            out.push(line(q, true, "contract-match", "proved, contract matches the certificate"))
         }
     }
     for q in entries.keys() {
-        if !seen.contains(q) { out.push(line(q, false, "certified, but the definition no longer exists")) }
+        if !seen.contains(q) { out.push(line(q, false, "removed", "certified, but the definition no longer exists")) }
     }
     out
 }
 
-// ---- signatures -----------------------------------------------------------------------
+// ---- signatures ----------------------------------------------------------------------
 
-/// The message a signature covers: the certificate without `signature`, as canonical JSON.
-pub fn signed_message(cert: Json) -> str { cert.without("signature").canonical() }
-
-pub fn short_id(kid: str) -> str { if kid.len() > 23 { "${kid[0..23]}..." } else { kid.clone() } }
-
-/// The certificate with a `signature` field added.
+/// The certificate with a `signature` under the certificate context.
 pub fn sign_cert(mut scratch: Scratch, cert: Json, key_path: str) -> Json needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
-    let key = public_of_private(mut scratch, key_path)?
-    let body = cert.without("signature")
-    let value = sign_bytes(mut scratch, key_path, body.canonical())?
-    let sig = jobj()
-    sig.set("alg", jstr(key.alg))
-    sig.set("context", jstr(sig_context()))
-    sig.set("key_id", jstr(key.key_id))
-    sig.set("value", jstr(std.enc.base64_str(value, std.enc.Base64.Standard)))
-    body.set("signature", sig)
-    body
-}
-
-pub struct SignatureError {
-    message: str
+    sign_doc(mut scratch, cert, key_path, certificate_context())?
 }
 
 /// Check the certificate's signature against trusted public keys; the key id that verified it.
 pub fn verify_cert(mut scratch: Scratch, cert: Json, trust: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SignatureError } {
-    let .Some(sig) = cert.get("signature") else { fail SignatureError { message: "the certificate is not signed" } }
-    let alg = sig.field_str("alg")
-    if !sig_algorithms().contains(alg) { fail SignatureError { message: "unsupported signature algorithm `$alg`" } }
-    if sig.field_str("context") != sig_context() { fail SignatureError { message: "unexpected signature context `${sig.field_str("context")}`" } }
-    let kid = sig.field_str("key_id")
-    let keys: Vec<PublicKey> = Vec.new()
-    for path in trust {
-        let k = try { load_public(mut scratch, path)? } catch { ToolError { message } => fail SignatureError { message: message.clone() } }
-        keys.push(k)
-    }
-    let .Some(key) = first_with_id(keys, kid) else {
-        fail SignatureError { message: "signed by ${short_id(kid)}, which is not a trusted key" }
-    }
-    if key.alg != alg { fail SignatureError { message: "the trusted key is ${key.alg}, the signature claims $alg" } }
-    let value = std.enc.base64_decode_vec(std.bytes.of_str(sig.field_str("value")), std.enc.Base64.Standard) catch {
-        _ => fail SignatureError { message: "the signature is not valid base64" }
-    }
-    let ok = try { verify_bytes(mut scratch, key.path, signed_message(cert), value)? } catch {
-        ToolError { message } => fail SignatureError { message: message.clone() }
-    }
-    if !ok { fail SignatureError { message: "the signature does not match the certificate: it was changed after signing" } }
-    key.key_id.clone()
+    verify_doc(mut scratch, cert, trust, certificate_context(), "certificate")?
 }
 
-priv fn first_with_id(keys: [PublicKey], kid: str) -> Option<PublicKey> {
-    for k in keys { if k.key_id == kid { return .Some(k.clone()) } }
-    .None
+// ---- the review record ----------------------------------------------------------------
+
+/// The review layer's evidence for one run: which certificate the run was
+/// compared with (its exact bytes), its signature status, and what the
+/// comparison said for each definition.
+pub struct ReviewRecord {
+    cert: FileDigest
+    /// verified | present, not verified | unsigned | rejected
+    signature: str
+    key_id: str
+    lines: Vec<CheckLine>
+}
+
+pub fn review_scope() -> str {
+    "The contracts and trusted sources a reviewer accepted, as pinned by this certificate. It changes only when someone re-certifies; proved refactors keep it."
+}
+
+pub fn ReviewRecord.ok(r: ReviewRecord) -> bool {
+    if r.signature == "rejected" { return false }
+    for l in r.lines { if !l.ok { return false } }
+    true
+}
+
+pub fn ReviewRecord.claim(r: ReviewRecord) -> str { if r.ok() { "matched" } else { "not matched" } }
+
+pub fn ReviewRecord.json(r: ReviewRecord) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(r.claim()))
+    j.set("scope", jstr(review_scope()))
+    let c = r.cert.json()
+    if !r.key_id.is_empty() { c.set("key_id", jstr(r.key_id)) }
+    j.set("certificate", c)
+    j.set("signature", jstr(r.signature))
+    let defs = jobj()
+    for l in r.lines { defs.set(l.qualname, jstr(l.status)) }
+    j.set("defs", defs)
+    j
 }

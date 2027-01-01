@@ -1,0 +1,128 @@
+// Compiled differential fixture: integer boundary cases inside BloodProof's subset.
+//
+// `bloodproof differential fixtures/boundaries.blood` runs every function here
+// on the boundary values of its parameter types (MIN, MIN+1, -1, 0, 1, 2,
+// 2^(n/2), MAX-1, MAX, ...). It compares what the compiled Blood program does,
+// at each optimisation profile, with what BloodProof's interpreter says Blood
+// does: the same value, or the same trap in the same function.
+//
+// Many of these functions trap on some inputs. That is the point: release
+// builds must keep every overflow, division and contract check. So this file
+// is not meant to pass `bloodproof prove`; it only has to stay inside the
+// subset BloodProof models.
+namespace boundaries
+
+// ---- trapping arithmetic, every width ------------------------------------------
+
+fn add_u8(a: u8, b: u8) -> u8 { a + b }
+
+fn sub_u16(a: u16, b: u16) -> u16 { a - b }
+
+fn mul_u32(a: u32, b: u32) -> u32 { a * b }
+
+fn add_u64(a: u64, b: u64) -> u64 { a + b }
+
+fn mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+fn sub_i8(a: i8, b: i8) -> i8 { a - b }
+
+fn mul_i16(a: i16, b: i16) -> i16 { a * b }
+
+fn add_i32(a: i32, b: i32) -> i32 { a + b }
+
+fn sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+fn mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+fn neg_i8(a: i8) -> i8 { -a }
+
+fn neg_i64(a: i64) -> i64 { -a }
+
+// ---- wrapping arithmetic -----------------------------------------------------------
+
+@overflow(wrap)
+fn wrap_add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+fn wrap_mul_i8(a: i8, b: i8) -> i8 { a * b }
+
+@overflow(wrap)
+fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+fn wrap_neg_i32(a: i32) -> i32 { -a }
+
+// `MIN / -1` still traps under wrap.
+@overflow(wrap)
+fn wrap_div_i16(a: i16, b: i16) -> i16 { a / b }
+
+// ---- division and remainder ----------------------------------------------------------
+
+fn div_u32(a: u32, b: u32) -> u32 { a / b }
+
+fn rem_u8(a: u8, b: u8) -> u8 { a % b }
+
+fn div_i8(a: i8, b: i8) -> i8 { a / b }
+
+fn rem_i64(a: i64, b: i64) -> i64 { a % b }
+
+fn div_i64(a: i64, b: i64) -> i64 { a / b }
+
+// ---- conversions wrap silently ---------------------------------------------------------
+
+fn i64_to_u8(x: i64) -> u8 { x.to_u8() }
+
+fn u64_to_i8(x: u64) -> i8 { x.to_i8() }
+
+fn u32_to_i32(x: u32) -> i32 { x.to_i32() }
+
+fn i8_to_u64(x: i8) -> u64 { x.to_u64() }
+
+fn i64_to_i16(x: i64) -> i16 { x.to_i16() }
+
+fn u64_to_i64(x: u64) -> i64 { x.to_i64() }
+
+// ---- comparisons: signed and unsigned ---------------------------------------------------
+
+fn lt_i64(a: i64, b: i64) -> bool { a < b }
+
+fn ge_u64(a: u64, b: u64) -> bool { a >= b }
+
+fn le_i8(a: i8, b: i8) -> bool { a <= b }
+
+// ---- control flow around the edges -------------------------------------------------------
+
+// The shape of anomalyco/blood#14399 (`min(i, n) - 1`) without its loop and
+// vector. It does not reproduce that miscompile; it keeps the pattern covered.
+fn min_minus_one(i: u64, n: u64) -> u64 {
+    let m = if i < n { i } else { n }
+    m - 1
+}
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+fn sat_add_u8(a: u8, b: u8) -> u8 {
+    if a > 255u8 - b { return 255u8 }
+    a + b
+}
+
+fn midpoint(a: u64, b: u64) -> u64 requires a <= b { a + (b - a) / 2 }
+
+fn half_up(x: u32) -> u32 ensures { r => r <= x } { x / 2 + x % 2 }
+
+fn checked_sub(a: u16, b: u16) -> u16 {
+    assert a >= b
+    a - b
+}
+
+fn sign_i32(x: i32) -> i32 {
+    if x < 0 { return -1i32 }
+    if x == 0 { 0i32 } else { 1i32 }
+}
+
+fn in_range(x: i64, hi: i64) -> bool { x >= 0 && x < hi && hi / (hi - x) >= 1 }
+
+fn pick(c: bool, a: i16) -> i16 { if c { a + 1 } else { a - 1 } }
