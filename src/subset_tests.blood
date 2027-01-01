@@ -1,0 +1,176 @@
+// `match`, loops with invariants, and declared failures: what is proved, what
+// is refuted, and what is refused.
+namespace bloodproof
+
+priv fn refuted_kinds(r: DefResult) -> Vec<str> {
+    let kinds: Vec<str> = Vec.new()
+    for ob in r.obligations {
+        if ob.status == "refuted" && !kinds.contains(ob.kind) { kinds.push(ob.kind.clone()) }
+    }
+    kinds.sort()
+    kinds
+}
+
+test "match: arms are tried in order and each knows the ones before it failed" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn ordered(x: u8) -> u8 ensures { r => r <= 245 } {\n    match x {\n        n if n > 10 => n - 10,\n        n => 10u8 - n,\n    }\n}\nfn unordered(x: u8) -> u8 ensures { r => r <= 245 } {\n    match x {\n        n if n > 5 => 10u8 - n,\n        _ => 0u8,\n    }\n}\nfn pick(x: u8) -> u8 ensures { r => r >= 1 } {\n    match x {\n        0 => 1u8,\n        1 | 2 => x,\n        _ => x - 1,\n    }\n}\nfn both(b: bool) -> u8 ensures { r => r <= 1 } {\n    match b {\n        true => 1u8,\n        false => 0u8,\n    }\n}\n")
+        std.test.assert_eq("ordered", pr.verdict("t.ordered"), "proved")
+        std.test.assert_eq("unordered", pr.verdict("t.unordered"), "refuted")
+        std.test.assert_eq("unordered kinds", std.text.join(refuted_kinds(pr.result("t.unordered")), ","), "overflow")
+        std.test.assert_eq("pick", pr.verdict("t.pick"), "proved")
+        std.test.assert_eq("both", pr.verdict("t.both"), "proved")
+    }
+}
+
+test "match: a non-exhaustive match is refused, and a binder belongs to its own arm" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn partial(x: u8) -> u8 ensures { r => r <= 2 } {\n    match x {\n        0 => 1u8,\n        1 => 2u8,\n    }\n}\nfn one_bool(b: bool) -> u8 ensures { r => r <= 1 } {\n    match b {\n        true => 1u8,\n    }\n}\nfn leak(x: u8) -> u8 ensures { r => r <= 255 } {\n    match x {\n        n if n > 3 => 1u8,\n        _ => n,\n    }\n}\n")
+        for name in ["t.partial", "t.one_bool"] {
+            std.test.assert_eq(name, pr.verdict(name), "unsupported")
+            assert pr.result(name).reason.contains("a `match` without a `_` arm")
+        }
+        std.test.assert_eq("leak", pr.verdict("t.leak"), "unsupported")
+    }
+}
+
+priv fn loop_source() -> str {
+    "namespace t\nfn triangle(n: u64) -> u64 requires n <= 1000 ensures { r => r * 2 == n * n + n } {\n    let total = 0u64\n    for i in 1..=n {\n        assert total * 2 + i == i * i\n        total += i\n    }\n    total\n}\nfn weak(n: u64) -> u64 requires n <= 1000 ensures { r => r == n } {\n    let total = 0u64\n    for i in 0..n { total += 1 }\n    total\n}\nfn broken(n: u64) -> u64 requires n >= 10 && n <= 1000 {\n    let total = 0u64\n    for i in 0..n {\n        assert total <= 5\n        total += i\n    }\n    total\n}\nfn never() -> u64 ensures { r => r == 0 } {\n    let c = 0u64\n    for i in 5u64..3u64 {\n        assert c == 0\n        c += 1\n    }\n    c\n}\nfn to_max() -> u64 ensures { r => r == 6 } {\n    let c = 0u64\n    for i in 250u8..=255u8 {\n        assert c == i.to_u64() - 250\n        c += 1\n    }\n    c\n}\nfn counted(n: u64) -> u64 ensures { r => r == n } {\n    let k = n\n    let steps = 0u64\n    // proof: decreases k\n    while k > 0 {\n        assert steps + k == n\n        k -= 1\n        steps += 1\n    }\n    steps\n}\nfn spin(n: u64) -> u64 ensures { r => r == 0 } {\n    let k = n\n    while k > 0 { k -= 0 }\n    k\n}\nfn rising(n: u64) -> u64 requires n < 100 ensures { r => r == 100 } {\n    let k = n\n    // proof: decreases k\n    while k < 100 {\n        assert k <= 100\n        k += 1\n    }\n    k\n}\nfn early(n: u64) -> u64 ensures { r => r <= n } {\n    for i in 0..n {\n        if i == 3 { return i }\n    }\n    0u64\n}\n"
+}
+
+test "for loops: the asserts that open the body are the invariant" {
+    provide { std.sys.Host } {
+        let pr = prove_text(loop_source())
+        std.test.assert_eq("triangle", pr.verdict("t.triangle"), "proved")
+        // Without an invariant, nothing is known about `total` in or after the loop.
+        std.test.assert_eq("weak", pr.verdict("t.weak"), "refuted")
+        std.test.assert_eq("weak kinds", std.text.join(refuted_kinds(pr.result("t.weak")), ","), "overflow,postcondition")
+        // An invariant the body does not keep.
+        std.test.assert_eq("broken", pr.verdict("t.broken"), "refuted")
+        std.test.assert_eq("broken kinds", std.text.join(refuted_kinds(pr.result("t.broken")), ","), "invariant")
+        // A reversed range runs zero times; `..=MAX` does not overflow its counter.
+        std.test.assert_eq("never", pr.verdict("t.never"), "proved")
+        std.test.assert_eq("to_max", pr.verdict("t.to_max"), "proved")
+        // Leaving a loop early is outside the subset.
+        std.test.assert_eq("early", pr.verdict("t.early"), "unsupported")
+        assert pr.result("t.early").reason.contains("inside a loop")
+    }
+}
+
+test "nested loops: each carries its own invariant" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn grid(n: u64) -> u64 requires n <= 100 ensures { r => r == n * n } {\n    let total = 0u64\n    for i in 0..n {\n        assert total == i * n\n        for j in 0..n {\n            assert total == i * n + j\n            total += 1\n        }\n    }\n    total\n}\nfn grid_bad(n: u64) -> u64 requires n <= 100 ensures { r => r == n * n } {\n    let total = 0u64\n    for i in 0..n {\n        assert total == i * n\n        for j in 0..n { total += 1 }\n    }\n    total\n}\n")
+        std.test.assert_eq("grid", pr.verdict("t.grid"), "proved")
+        // The inner loop says nothing about `total`, so the outer invariant cannot be kept.
+        std.test.assert_eq("grid_bad", pr.verdict("t.grid_bad"), "refuted")
+        assert refuted_kinds(pr.result("t.grid_bad")).contains("invariant")
+    }
+}
+
+test "while loops: the measure must fall on every pass" {
+    provide { std.sys.Host } {
+        let pr = prove_text(loop_source())
+        std.test.assert_eq("counted", pr.verdict("t.counted"), "proved")
+        std.test.assert_eq("spin", pr.verdict("t.spin"), "unproved")
+        let missing = false
+        for ob in pr.result("t.spin").obligations { if ob.kind == "termination" && ob.message.contains("// proof: decreases") { missing = true } }
+        assert missing
+        // `k` rises: the named measure does not fall.
+        std.test.assert_eq("rising", pr.verdict("t.rising"), "refuted")
+        std.test.assert_eq("rising kinds", std.text.join(refuted_kinds(pr.result("t.rising")), ","), "termination")
+    }
+}
+
+test "a refuted invariant replays into a failed assert" {
+    provide { std.sys.Host } {
+        let pr = prove_text(loop_source())
+        let r = pr.result("t.broken")
+        let msg = ""
+        for ob in r.obligations { if ob.status == "refuted" && msg.is_empty() { msg = replay(pr.p, r, ob) } }
+        // `n >= 10` makes every counterexample reach the pass where `total` passes 5,
+        // whichever model the solver picks.
+        assert msg.starts_with("confirmed")
+        assert msg.contains("assertion_failed")
+        // `weak` runs clean on every input, so its refutations are unreachable loop states.
+        let w = pr.result("t.weak")
+        let seen = 0u64
+        for ob in w.obligations {
+            if ob.status == "refuted" {
+                let m = replay(pr.p, w, ob)
+                assert m.starts_with("not reproduced")
+                assert m.contains("invariant")
+                seen += 1
+            }
+        }
+        assert seen > 0
+    }
+}
+
+priv fn failure_source() -> str {
+    "namespace t\npub struct Bad {}\npub enum Why { Zero, Big }\nfn checked(x: u64) -> u64 fails { Bad } ensures { r => r > 0 } {\n    if x == 0 { fail Bad {} }\n    x\n}\nfn why(x: u64) -> u64 fails { Why } ensures { r => r >= 1 && r <= 100 } {\n    if x == 0 { fail .Zero }\n    if x > 100 { fail Why.Big }\n    x\n}\nfn passes(x: u64) -> u64 fails { Bad } ensures { r => r >= 1 } { checked(x)? / 2 + 1 }\nfn fallback(x: u64) -> u64 ensures { r => r > 0 } { checked(x) ?? 7 }\nfn handled(x: u64) -> u64 ensures { r => r >= 1 && r <= 100 } {\n    why(x) catch {\n        Why.Zero => 1,\n        Why.Big => 2,\n    }\n}\nfn wrong(x: u64) -> u64 ensures { r => r > 5 } { checked(x) ?? 3 }\nfn only_returns(x: u64) -> u64 fails { Bad } ensures { r => r >= 100 } {\n    if x < 100 { fail Bad {} }\n    x\n}\nfn unhandled(x: u64) -> u64 ensures { r => r > 0 } { checked(x) }\nfn half_caught(x: u64) -> u64 ensures { r => r >= 1 } {\n    why(x) catch {\n        Why.Zero => 1,\n    }\n}\nfn undeclared(x: u64) -> u64 fails { Bad } ensures { r => r > 0 } {\n    if x == 0 { fail Why.Big }\n    x\n}\n"
+}
+
+test "failures: fails, ?, ?? and catch" {
+    provide { std.sys.Host } {
+        let pr = prove_text(failure_source())
+        for name in ["t.checked", "t.why", "t.passes", "t.fallback", "t.handled"] { std.test.assert_eq(name, pr.verdict(name), "proved") }
+        // `?? 3` can return 3.
+        std.test.assert_eq("wrong", pr.verdict("t.wrong"), "refuted")
+        // `ensures` speaks for returns only: failing below 100 is allowed.
+        std.test.assert_eq("only_returns", pr.verdict("t.only_returns"), "proved")
+    }
+}
+
+test "failures: unhandled calls, partial catches and undeclared errors are refused" {
+    provide { std.sys.Host } {
+        let pr = prove_text(failure_source())
+        std.test.assert_eq("unhandled", pr.verdict("t.unhandled"), "unsupported")
+        assert pr.result("t.unhandled").reason.contains("which can fail")
+        std.test.assert_eq("half_caught", pr.verdict("t.half_caught"), "unsupported")
+        assert pr.result("t.half_caught").reason.contains("does not handle")
+        std.test.assert_eq("undeclared", pr.verdict("t.undeclared"), "unsupported")
+        assert pr.result("t.undeclared").reason.contains("not in the `fails` clause")
+    }
+}
+
+test "the interpreter returns a failure as a failure, not a trap" {
+    provide { std.sys.Host } {
+        let pr = prove_text(failure_source())
+        let di = pr.p.find("t.why") ?? 0u64
+        let it = Interpreter.new(200u64)
+        let got = try {
+            let v = it.run(pr.p, di, [IVal.Int { v: big("0") }])?
+            "value ${v.show()}"
+        } catch {
+            Stop.Fail { tag } => "fail $tag",
+            Stop.Trap { kind, .. } => "trap $kind",
+            Stop.Ret { value } => "value ${value.show()}",
+        }
+        std.test.assert_eq("why(0)", got, "fail t.Why.Zero")
+        // `??` gives the fallback, `catch` the arm of the error raised, `?` passes it on.
+        for c in [("t.fallback", "0", "7"), ("t.fallback", "5", "5"), ("t.handled", "0", "1"), ("t.handled", "200", "2"), ("t.handled", "42", "42"), ("t.passes", "0", "fail t.Bad"), ("t.passes", "9", "5")] {
+            let di2 = pr.p.find(c.0) ?? 0u64
+            let v = try { it.run(pr.p, di2, [IVal.Int { v: big(c.1) }])?.show() } catch {
+                Stop.Fail { tag } => "fail $tag",
+                _ => "stopped",
+            }
+            std.test.assert_eq("${c.0}(${c.1})", v, c.2.clone())
+        }
+    }
+}
+
+test "lexer: string interpolation may hold strings and braces" {
+    // `$$` is a literal `$`: the lexed text is `let s = "a ${if b { "x" } else { "}" }} c"`, then `let t = "$$5"`.
+    let toks = lex("let s = \"a $${if b { \"x\" } else { \"}\" }} c\"\nlet t = \"$$$$5\"\n") catch { _ => Vec.new() }
+    let strs = 0u64
+    for t in toks { if t.kind == Kind.Str { strs = strs + 1 } }
+    std.test.assert_eq("string tokens", "$strs", "2")
+    provide { std.sys.Host } {
+        let cli = std.sys.Fs.read_text("src/cli.blood") catch { _ => "" }
+        assert !cli.is_empty()
+        let ok = try {
+            let _ = lex(cli)?
+            true
+        } catch { LexError { .. } => false }
+        assert ok
+    }
+}

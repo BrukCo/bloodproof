@@ -12,7 +12,7 @@ pub fn prove_files_for_test(files: [str]) -> Proved needs { std.sys.Process, std
     for f in files {
         let text = std.sys.Fs.read_text(f) catch { _ => "" }
         assert !text.is_empty()
-        let m = parse_source(f, text) catch { _ => Module { file: f.clone(), defs: Vec.new() } }
+        let m = parse_source(f, text) catch { _ => Module { file: f.clone(), defs: Vec.new(), errors: Vec.new() } }
         modules.push(m)
     }
     let p = Program.new(modules)
@@ -30,7 +30,7 @@ pub fn prove_text(src: str) -> Proved needs { std.sys.Process, std.sys.Fs, std.s
 
 /// Parse and verify one source text, with every definition claimed under `strict`.
 pub fn prove_text_with(src: str, strict: bool) -> Proved needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
-    let m = parse_source("test.blood", src) catch { _ => Module { file: "test.blood", defs: Vec.new() } }
+    let m = parse_source("test.blood", src) catch { _ => Module { file: "test.blood", defs: Vec.new(), errors: Vec.new() } }
     let p = Program.new([m])
     let results = verify(p, 20000u64, strict) catch { ToolError { message } => {
         std.test.fail_msg("verify failed: $message")
@@ -100,6 +100,16 @@ test "termination: recursion must end" {
     }
 }
 
+test "control: match, loops and failures, all proved" {
+    provide { std.sys.Host } {
+        expect_verdicts("examples/control.blood", [
+            ("control.grade", "proved"), ("control.distance_to_ten", "proved"), ("control.triangle", "proved"),
+            ("control.gcd", "proved"), ("control.parse_level", "proved"), ("control.halve_even", "proved"),
+            ("control.level_or_one", "proved"), ("control.next_level", "proved"), ("control.level_code", "proved"),
+        ])
+    }
+}
+
 fn first_replay(pr: Proved, qualname: str) -> str needs { std.test.Asserts } {
     let r = pr.result(qualname)
     for ob in r.obligations {
@@ -142,6 +152,6 @@ test "every example is covered" {
         let entries = std.sys.Fs.list("examples") catch { _ => Vec.new() }
         for e in entries { if e.name.ends_with(".blood") { names.push(e.name.clone()) } }
         names.sort()
-        std.test.assert_eq("examples", std.text.join(names, ","), "ledger.blood,requires_gap.blood,termination.blood,traps.blood")
+        std.test.assert_eq("examples", std.text.join(names, ","), "control.blood,ledger.blood,requires_gap.blood,termination.blood,traps.blood")
     }
 }

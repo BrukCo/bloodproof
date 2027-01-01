@@ -98,6 +98,50 @@ priv fn push_tok(mut out: Vec<Token>, kind: Kind, text: str, line: u64, col: u64
     nl = false
 }
 
+/// The index of the quote that closes the string opening at `start`, or the
+/// end of `src`. An interpolation `${...}` may hold strings of its own, so
+/// `"${if ok { "yes" } else { "no" }}"` is one string; `$$` is a literal `$`.
+priv fn string_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let j = start + 1
+    loop {
+        if j >= n { return n }
+        let b = src.byte(j)
+        if b == 92u8 {
+            j = j + 2
+        } else if b == 34u8 {
+            return j
+        } else if b == 36u8 && j + 1 < n && src.byte(j + 1) == 36u8 {
+            j = j + 2
+        } else if b == 36u8 && j + 1 < n && src.byte(j + 1) == 123u8 {
+            j = interpolation_end(src, j + 2)
+        } else {
+            j = j + 1
+        }
+    }
+}
+
+/// The index just past the `}` that closes an interpolation whose body starts at `start`.
+priv fn interpolation_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let depth = 1u64
+    let j = start
+    loop {
+        if j >= n { return n }
+        let b = src.byte(j)
+        if b == 34u8 {
+            j = string_end(src, j) + 1
+            continue
+        }
+        if b == 123u8 { depth = depth + 1 }
+        if b == 125u8 {
+            depth = depth - 1
+            if depth == 0 { return j + 1 }
+        }
+        j = j + 1
+    }
+}
+
 pub fn lex(src: str) -> Vec<Token> fails { LexError } { lex_from(src, 1u64, 1u64)? }
 
 pub fn lex_from(src: str, line0: u64, col0: u64) -> Vec<Token> fails { LexError } {
@@ -130,6 +174,11 @@ pub fn lex_from(src: str, line0: u64, col0: u64) -> Vec<Token> fails { LexError 
                 let text = src[i + 3..end].clone()
                 let shown = if text_at(text, 0u64, " ") { text[1..text.len()].clone() } else { text }
                 push_tok(mut out, .Doc, shown, line, col, mut nl)
+            } else if src[i + 2..end].trim().starts_with("proof:") {
+                // `///` is refused inside a body, so a loop's measure is a
+                // plain comment. It keeps its `//`, so that an item's own
+                // annotations are still `///` only.
+                push_tok(mut out, .Doc, "//${src[i + 2..end].trim()}", line, col, mut nl)
             }
             col = col + (end - i)
             i = end
@@ -150,11 +199,7 @@ pub fn lex_from(src: str, line0: u64, col0: u64) -> Vec<Token> fails { LexError 
             continue
         }
         if ch == 34u8 {
-            let j = loop (j: u64 = i + 1) {
-                if j >= n { break j }
-                if src.byte(j) == 34u8 { break j }
-                continue(if src.byte(j) == 92u8 { j + 2 } else { j + 1 })
-            }
+            let j = string_end(src, i)
             if j >= n { fail LexError { message: "unterminated string", line, col } }
             let text = src[i..j + 1].clone()
             push_tok(mut out, .Str, text.clone(), line, col, mut nl)

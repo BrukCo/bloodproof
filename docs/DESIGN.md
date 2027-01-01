@@ -11,29 +11,29 @@ Every **claim** needs a proof, as in Rattle. A definition is claimed when:
 3. **it mentions a function that has a `requires`**, so it owes that function's call sites;
 4. **a claimed definition calls it**, so that definition's proof rests on it.
 
-A claimed definition BloodProof cannot model (a function with strings or loops that declares a contract, a `type ... where`, an I/O shell that calls a function with a `requires`) is **refused** as `UNSUPPORTED`, unless it carries `/// proof: trusted <reason>`. Its reason names the rule that claims it. A definition nothing claims is `UNCLAIMED`: listed in every report and record, never refused, and never assumed by a proof. `--strict` claims every definition and refuses `trusted` ones, which is Rattle's full rule.
+A claimed definition BloodProof cannot model (a function with strings or structs that declares a contract, a `type ... where`, an I/O shell that calls a function with a `requires`) is **refused** as `UNSUPPORTED`, unless it carries `/// proof: trusted <reason>`. Its reason names the rule that claims it. A definition nothing claims is `UNCLAIMED`: listed in every report and record, never refused, and never assumed by a proof. `--strict` claims every definition and refuses `trusted` ones, which is Rattle's full rule.
 
 The tool stays fail-closed where it matters. Nothing that carries a claim passes unchecked, and nothing passes in silence. Rule 3 matches names in code BloodProof cannot parse (any identifier equal to the simple name of a function with a `requires`), so it over-approximates. A false match claims too much and refuses, and it never claims too little.
 
-**Why claims, not definitions.** Blood's testing story is graded: `pkg/verify` reports `Proved`, `Bounded`, `Sampled`, `Violated` or `Unknown`. Most real Blood code is outside the subset. On BloodProof's own source, 6 definitions can be modelled and 345 cannot. Requiring a proof of every definition turns those 345 into `trusted` annotations. An agent, or a hurried human, learns that the annotation is what makes a build pass. Claims keep the annotation for the cases a human must really vouch for: code that promises something, or that proved code depends on.
+**Why claims, not definitions.** Blood's testing story is graded: `pkg/verify` reports `Proved`, `Bounded`, `Sampled`, `Violated` or `Unknown`. Most real Blood code is outside the subset. On BloodProof's own source, 6 definitions can be modelled and 432 cannot, because that code is mostly structs and strings. Requiring a proof of every definition turns those 432 into `trusted` annotations. An agent, or a hurried human, learns that the annotation is what makes a build pass. Claims keep the annotation for the cases a human must really vouch for: code that promises something, or that proved code depends on.
 
 ## Implementation
 
-BloodProof is a Blood program (`package.blood`, toolchain 0.0.30). It has its own lexer and parser for the subset it models, so it reads `.blood` files without calling the compiler. Two external tools do the work that must not be hand-rolled:
+BloodProof is a Blood program (`package.blood`, toolchain 0.0.30). It has its own lexer and parser for the subset it models. It asks the Blood compiler to confirm that reading ([the front end](#front-end)), but every verdict comes from BloodProof's own model. External tools do the work that must not be hand-rolled:
 
 | Tool | Used for | Found via |
 |---|---|---|
 | [Z3](https://github.com/Z3Prover/z3) (4.13 or newer) | proving obligations, finding counterexamples | `BLOODPROOF_Z3`, else `z3` on `PATH` |
 | OpenSSL (3.5 or newer) | SHA-512 / SHA3-512 fingerprints and file digests, ML-DSA key generation, signing and verification | `BLOODPROOF_OPENSSL`, else `openssl` on `PATH` |
-| Blood (0.0.30) and its Clang backend | only `differential`: building the fixture harness; `gate` records their identity in the build record | `BLOODPROOF_BLOOD`, else `blood` on `PATH`; Blood's own `BLOOD_CC`, else `clang` |
+| Blood (0.0.30) and its Clang backend | the front end (`blood --json check`, `map`, `show`); `differential`: building the fixture harness; `gate` records their identity in the build record | `BLOODPROOF_BLOOD`, else `blood` on `PATH`; Blood's own `BLOOD_CC`, else `clang` |
 
-They run as subprocesses through `std.sys.Process`, with inputs passed as files in a private (mode 0700) scratch directory that is removed afterwards. A missing tool is a usage error (exit 2), never a pass.
+They run as subprocesses through `std.sys.Process`, with inputs passed as files in a private (mode 0700) scratch directory that is removed afterwards. A missing Z3 or OpenSSL is a usage error (exit 2), never a pass. A missing Blood leaves the front end `not checked`, and every report and receipt says so.
 
 **One solver run per program.** `vcgen.blood` turns each function into SMT-LIB 2 text. Every intermediate value is bound to a fresh constant by an equation (`|t:N|`, `|c:N|` for call results), so terms stay small and linear in the size of the function. Each function's facts sit inside `(push 1)` / `(pop 1)`, and each obligation inside a nested scope that asserts its negation, followed by `(check-sat)` and `(get-value ...)` for the counterexample. Markers printed with `(echo ...)` tie every answer back to its obligation, and `smt.blood` parses Z3's S-expression output. `sat` means refuted, `unsat` proved, anything else `UNKNOWN`.
 
 ## Semantics
 
-BloodProof encodes Blood 0.0.28 semantics (re-checked unchanged on 0.0.30), checked against the compiler in blood-security-lab's pinned image:
+BloodProof encodes Blood 0.0.28 semantics (re-checked unchanged on 0.0.30), checked against the compiler in blood-security-lab's pinned image. `match`, loops and failures were checked on 0.0.30:
 
 | Construct | Blood | Encoding |
 |---|---|---|
@@ -42,6 +42,10 @@ BloodProof encodes Blood 0.0.28 semantics (re-checked unchanged on 0.0.30), chec
 | `/`, `%` | truncate toward zero; trap on zero and on signed `MIN / -1`, even under wrap | truncating division over `|a| / |b|`, with both obligations |
 | `x.to_T()` | wraps silently | modulo reduction, plus a `lossless_conversion` obligation |
 | `requires`, `ensures`, `assert` | runtime checks (traps) | obligations, proved for every input |
+| `match` on an integer or `bool` | arms in order, the first match wins; guards; binders; must be exhaustive | an `if` chain over the scrutinee, bound once. Each arm knows that the arms before it did not match. A binder is scoped to its own guard and body. A `match` without `_`, an unguarded binder, or both `true` and `false` is refused, as Blood refuses it |
+| `for i in a..b`, `a..=b` | bounds evaluated once; a reversed range runs zero times; `..=MAX` does not overflow | [an invariant](#loops), with the counter as a mathematical integer |
+| `while c { ... }` | may not end | [an invariant and a measure](#loops) |
+| `fail`, `fails`, `?`, `??`, `catch` | a declared error ends the function; `ensures` is not checked on that path | [a failure flag and an error code](#failures) |
 
 Mathematical integers with range obligations are exact for trapping arithmetic: if no operation overflows, the machine result equals the mathematical one. A function's parameters are assumed to lie in their types' ranges.
 
@@ -65,6 +69,36 @@ Contracts may call other functions, through those functions' contracts, but not 
 
 This proves that recursion ends. It does not prove that it fits on the stack: blood-security-lab's F-LANG-05 (deep recursion ends in SIGSEGV) is outside what BloodProof checks.
 
+## Loops
+
+A loop is verified with an invariant, as in Dafny or Why3, but written in plain Blood: the `assert`s that open the loop body. For `for i in a..b` (and `a..=b`), BloodProof:
+
+1. evaluates `a` and `b` once, and proves the invariant on entry, with `i = a` (when the range is not empty);
+2. gives every variable the body assigns a fresh value within its type's range, and `i` a fresh value between `a` and the range's end, then assumes the invariant. This stands for an arbitrary pass;
+3. runs the body once symbolically with `i` below the end, checks every obligation in it, and proves the invariant again with `i + 1`;
+4. continues after the loop from a fresh state in which the counter is at the end and the invariant holds.
+
+A reversed range (`5..3`) runs zero times, and `..=MAX` does not overflow its counter. Both hold in Blood 0.0.30, and the encoding respects them because the counter is a mathematical integer bounded by the end, not a machine integer.
+
+`while c { ... }` is the same, except that `c` is evaluated at the head of each pass, with its own obligations, and the state after the loop is one where the invariant holds and `c` is false. A `while` loop also needs a measure: `// proof: decreases <expr>`, a plain comment on the line before the loop, because Blood refuses `///` inside a body. The measure must be `>= 0` at the head of a pass and smaller after it. Without a measure, the loop is `UNPROVED` with a missing-annotation obligation. A `for` loop over a range always ends, so it needs none. Loops nest, and each has its own invariant.
+
+After a loop, BloodProof knows only three things: what held before it about variables the loop does not assign, the invariant, and the exit condition. When a proof fails after a loop, the replay usually does not reproduce it, because the counterexample is a loop state the code never reaches. The report then says that the invariant is too weak.
+
+Not supported: `loop`, `break`, `continue`, and `return`, `fail` or `?` inside a loop body.
+
+## Failures
+
+A function that declares `fails { E, ... }` ends in one of two ways: with a value, or with an error. BloodProof models an error as a path flag plus an error code. The code is the index of the error's tag among every error the program declares: `ns.E` for a struct, `ns.E.V` for an enum variant.
+
+- `fail E {}`, `fail E.V` and `fail .V` end the function with that error. It must be listed in `fails` and carry no fields.
+- `ensures` is checked on returns only. Blood does not check it on the failure path, and neither does BloodProof.
+- A call to a fallible function gives an uninterpreted result as before, plus an uninterpreted `fails` flag and `error` code for that call. The code is one of the callee's declared errors. The callee's `ensures` is assumed only when it did not fail.
+- The caller must handle the call, as Blood requires. `f(x)?` passes the failure on, so the caller must declare it. `f(x) ?? d` replaces it with `d`. `f(x) catch { E.V => ..., _ => ... }` picks an arm by error, and must cover every error `f` declares. An unhandled call is refused.
+
+`catch` is supported only directly on a call. On a larger expression, Blood's `catch` catches only the `?` and `fail` inside it, a distinction that is easy to get wrong in a model. `try` blocks are not supported.
+
+The interpreter returns a failure as a result (`fail <tag>`), not a trap. The differential harness prints failures the same way, so for the fixture's fallible functions the comparison with the compiled program covers failures too, tags included.
+
 ## Counterexamples and replay
 
 When Z3 refutes an obligation, BloodProof reads the model's parameter values and the values of the calls involved. It then runs the function on those inputs in `interp.blood`, which implements Blood's runtime semantics independently of the Z3 encoding:
@@ -81,8 +115,9 @@ The Rattle edition of proof-gap-lab used the same check: every refused theorem w
 ## Soundness evidence
 
 - `src/soundness_tests.blood` runs every proved function from the examples on 3000 inputs each (a seeded SplitMix64 generator, biased to type boundaries). Each run must finish without a trap or a silent wrap, and satisfy its `ensures`, which the interpreter checks at runtime as Blood does.
-- `src/vcgen_tests.blood` holds one small program per rule, with a negative case beside each positive one. `src/examples_tests.blood` and `src/cli_tests.blood` pin the verdicts of the examples, the certificate checks and every signing path.
-- `blood test` runs all of them; CI runs them on Ubuntu 26.04 with the distribution's Z3 and OpenSSL.
+- `src/vcgen_tests.blood` and `src/subset_tests.blood` (`match`, loops, failures) hold one small program per rule, with a negative case beside each positive one. `src/frontend_tests.blood` covers agreement, disagreement and rejection by the compiler. `src/examples_tests.blood` and `src/cli_tests.blood` pin the verdicts of the examples, the certificate checks and every signing path.
+- `blood test` runs all of them. CI runs `scripts/ci.sh` (tests, proof gate, refused examples, differential record, run receipt) on Ubuntu 26.04 with the distribution's Z3, OpenSSL and Clang. `scripts/ci-docker.sh` runs the same job locally in that container.
+- A test must not depend on which counterexample the solver returns: Z3 versions differ, and a model that one version picks can be unreachable on another. A test that replays a counterexample constrains the inputs (through `requires`) so that every model reaches the failure.
 - `scripts/blood-check.sh` confirms that every example is valid Blood and behaves as the model predicts, including the runtime trap in `requires_gap`.
 - `bloodproof differential fixtures/boundaries.blood` checks the interpreter, the oracle for replay and for the soundness tests, against what the real compiler builds, at each optimisation profile. See [the differential fixture](#model-against-compiler-the-differential-fixture).
 - `src/verifier_tests.blood` pins the model revision to the model's source, so a verdict's recorded revision names one model.
@@ -97,7 +132,7 @@ A certificate maps each definition to its verdict, its contract fingerprint and 
 - trusted definitions are checked against the **source** fingerprint;
 - unclaimed definitions are recorded as `unclaimed`. Deleting a contract (and its `trusted` note) is the cheapest way out of a proof, and `prove` accepts the result. `check` does not: a definition certified with any other verdict that is now unclaimed fails as `claim-withdrawn`, until a reviewer re-certifies it.
 
-Fingerprints are computed over the token stream (kind and text of each token), so whitespace and `//` comments do not matter, but `///` doc comments do, because proof annotations live there.
+Fingerprints are computed over the token stream (kind and text of each token), so whitespace and `//` comments do not matter. `///` doc comments and `// proof:` comments do, because proof annotations live there.
 
 **Hash choice.** SHA-512 by default; SHA3-512 with `--hash sha3-512`. Both give 256-bit collision resistance, which stays strong against quantum search. The algorithm is configurable and recorded in each certificate (`"hash": "sha512"`, and a `sha512:` prefix on every fingerprint), so a future algorithm can be added without breaking the format.
 
@@ -127,6 +162,7 @@ A green CI run can mean several different things: the source was proved, a revie
 |---|---|---|---|---|
 | Verifier and model | BloodProof itself: version, model revision, executable, Z3, OpenSSL | `VerifierIdentity` | `verifier.blood` | part of every receipt and differential record |
 | Source proof | the source files (exact bytes), under the model | `ProofRecord` | `proof.blood` (proof by `vcgen.blood`) | the receipt's `source_proof` |
+| Front end | the same files, as the Blood compiler reads them | `FrontEnd` | `frontend.blood` | the receipt's `front_end` |
 | Review | the certificate: what a reviewer accepted | `ReviewRecord` | `certificate.blood` | the certificate file, and the receipt's `review` |
 | Build | the artifact, its toolchain and flags, the sources it compiles | `BuildRecord` | `build.blood` | the receipt's `build` |
 | Model against compiler | a toolchain, its flags, a fixture, and the model | differential record | `differential.blood` | a standalone `bloodproof-differential/1` file |
@@ -137,7 +173,7 @@ A green CI run can mean several different things: the source was proved, a revie
 Three rules hold the layers apart:
 
 1. **One subject per record.** A proof record is about source bytes, never about a binary. A build record says what was built, never that it works. A differential record is about a toolchain and the model, never about an artifact.
-2. **Claims are computed, not written.** A receipt's `claims` are the `claim` of each record it binds. The receipt module refuses to issue a receipt from a record that did not show what it must (a refused proof, an unmatched certificate, a rejected signature, a build that compiles unchecked sources, compiled evidence without a build). So a receipt cannot claim more than its records show, whichever command asks for it.
+2. **Claims are computed, not written.** A receipt's `claims` are the `claim` of each record it binds. The receipt module refuses to issue a receipt from a record that did not show what it must (a refused proof, a front end the compiler rejected or disagreed with, an unmatched certificate, a rejected signature, a build that compiles unchecked sources, compiled evidence without a build). So a receipt cannot claim more than its records show, whichever command asks for it.
 3. **Each layer changes on its own clock.** The certificate changes only on re-certification, so proved refactors keep it. Differential records change with the toolchain. Receipts change every run. An unchanged certificate digest across two receipts means the same reviewed contracts. A new source or artifact digest means a new build, and the receipt says no proof covers it.
 
 ### Verifier and model
@@ -153,6 +189,20 @@ The verifier identity also records the digest of the running executable (from `a
 ### Source proof
 
 The proof is `vcgen`'s. The proof record adds what the proof is about but does not itself carry: the exact bytes of the files it read. Certificates fingerprint token streams, so that comments and layout do not force a re-review. Proof records digest bytes, so that they name one input. The record lists each definition's verdict, the counts (proved, trusted, unclaimed, refused), and `--strict`. Its claim is `proved` when no claim was refused (and, under `--strict`, nothing was trusted). Its scope says that unclaimed definitions are listed, not proved.
+
+### Front end
+
+BloodProof reads Blood with its own lexer and parser. If that reading drifts from the compiler's, a proof could be about code that Blood refuses, or about a contract that Blood reads differently. So the front-end layer asks the compiler about the same files:
+
+1. `blood --json check`: Blood accepts them. Names resolve, types check, every `match` is exhaustive, every `fail` is declared the way Blood wants it. If not, the state is `rejected`, with the first diagnostic.
+2. `blood --json map --names --all`: the compiler and BloodProof see the same functions and refinement types, in both directions.
+3. `blood --json map --sig --all`, plus `blood --json show --sig` for private definitions, which `map --sig` leaves out. For every claimed function whose signature BloodProof modelled, and every claimed refinement type, the tokens from `(` (or `=`) to the end must be BloodProof's, token for token: parameters, return type, `fails`, `requires`, `ensures`. Comments and layout do not count. A changed operator, literal or type does.
+
+The files are checked in their own package when they all lie under one package's `src`. Otherwise (`examples/`, for instance) they are checked in a temporary package that holds copies of exactly those files.
+
+The record's claim is `agreed`, `disagreed`, `rejected` or `not checked`. A disagreement or a rejection refuses `prove`, `certify`, `check` and `gate`, exactly as a refused proof does. `not checked` (no `blood` found, or `--no-compiler`) is allowed, and the report, the JSON and the receipt all say so. `verify-receipt --require-front-end` accepts only `agreed`.
+
+The check covers what the compiler exposes: whether it accepts the files, the set of definitions, and their signatures. Blood 0.0.30 has no way to export a function body (`blood show --expanded` only expands `@derive`). So BloodProof's reading of bodies is checked only indirectly, by replay, the soundness tests and the differential. The compiler never decides a verdict. It can only refuse a run whose reading it does not share. It costs three or four compiler calls per run, about 0.15 s on the examples.
 
 ### Review
 
@@ -178,14 +228,14 @@ The build record's claim is always `recorded, not proved`. Nothing in BloodProof
 
 ### Model against compiler: the differential fixture
 
-Replay and the soundness tests check the prover against BloodProof's own interpreter. Both assume that the interpreter is what Blood does. The compiler can break that assumption even where the source model is right. [anomalyco/blood#14399](https://github.com/anomalyco/blood/issues/14399) is an example: with Apple clang 21 on macOS arm64, a `--release` build (and a build with no profile flag) computes `std.num.min(i, n) - 1` in a loop as `i - 1`, while `--dev` and `--opt 1` are right. That code uses vectors and loops, outside the subset, so no proof was wrong. But a proof about the source says nothing about that binary, and the same could happen inside the subset.
+Replay and the soundness tests check the prover against BloodProof's own interpreter. Both assume that the interpreter is what Blood does. The compiler can break that assumption even where the source model is right. [anomalyco/blood#14399](https://github.com/anomalyco/blood/issues/14399) is an example: with Apple clang 21 on macOS arm64, a `--release` build (and a build with no profile flag) computes `std.num.min(i, n) - 1` in a loop as `i - 1`, while `--dev` and `--opt 1` are right. That code indexes a vector, outside the subset, so no proof was wrong. But a proof about the source says nothing about that binary, and the same could happen inside the subset.
 
 This layer measures that gap for one toolchain. Its subject is the toolchain and the model, never an artifact, so it has its own document:
 
-1. **The fixture** is a Blood file of functions inside the subset, with integer or `bool` parameters and results, one namespace, no `main`. [`fixtures/boundaries.blood`](../fixtures/boundaries.blood) has 41: trapping `+ - *` and unary `-` at every width, the same under `@overflow(wrap)`, `/` and `%` signed and unsigned (including `MIN / -1` under wrap), every kind of conversion, signed and unsigned comparisons, early `return`, `requires`, `ensures`, `assert`, short-circuit guards, and the `min(i, n) - 1` shape of #14399 without its loop (which does not reproduce that bug).
-2. **Cases.** Each parameter takes its type's boundary values: MIN, MIN+1, -2^(n/2), -2, -1, 0, 1, 2, 2^(n/2), MAX-1, MAX (signed); 0, 1, 2, 2^(n/2), 2^(n-1), MAX-1, MAX (unsigned). Every combination runs, up to 512 per function: 2,556 cases for the shipped fixture, 416 of them traps.
-3. **Expected outcomes** come from the interpreter: a value, or a trap kind and the function it happens in.
-4. **The harness** is the fixture plus a generated `main` that reads `name arg...` lines from a file and prints one result per line. Inputs arrive at run time, so Clang cannot fold the cases into constants. It is built with `blood build` and each profile's flags, in a private scratch package.
+1. **The fixture** is a Blood file of functions inside the subset, with integer or `bool` parameters and results, one namespace, no `main`. Any error a function raises is declared in the fixture and carries no fields. [`fixtures/boundaries.blood`](../fixtures/boundaries.blood) has 50 functions. They cover trapping `+ - *` and unary `-` at every width, the same under `@overflow(wrap)`, and `/` and `%` signed and unsigned (including `MIN / -1` under wrap). They also cover every kind of conversion, signed and unsigned comparisons, early `return`, `requires`, `ensures`, `assert` and short-circuit guards. Then come `match` with literals, guards and binders, `for` and `while` loops, and failures handled with `?`, `??` and `catch`. The `min(i, n) - 1` shape of #14399 appears twice, without and with its loop. Neither reproduces that bug, which needs the vector.
+2. **Cases.** Each parameter takes its type's boundary values: MIN, MIN+1, -2^(n/2), -2, -1, 0, 1, 2, 2^(n/2), MAX-1, MAX (signed); 0, 1, 2, 2^(n/2), 2^(n-1), MAX-1, MAX (unsigned). Every combination runs, up to 512 per function: 2,714 cases for the shipped fixture, 427 of them traps.
+3. **Expected outcomes** come from the interpreter: a value, a failure with its tag, or a trap kind and the function it happens in. Cases that exceed the interpreter's step or depth limits are left out.
+4. **The harness** is the fixture plus a generated `main` that reads `name arg...` lines from a file and prints one result per line. A function that can fail is called through a generated `bp_show_<name>`, which catches each declared error and prints `fail <tag>`. Inputs arrive at run time, so Clang cannot fold the cases into constants. It is built with `blood build` and each profile's flags, in a private scratch package.
 5. **Comparison.** Expected returns run in one process. Each expected trap runs in its own, because a trap ends the process, and the `blood trap: <kind> in <pkg>:<function>` line must name the same kind and function. If the batch fails, every case is re-run alone to name the one that differs.
 
 `bloodproof differential FIXTURE --profile ... --record PATH [--sign KEY]` writes the **differential record** (`bloodproof-differential/1`): its `subject` (toolchain identity and fixture digest), the verifier identity (with the model revision), and for each profile its flags, case counts, claim (`matched`, `differs` or `not checked`) and every difference. `--json` prints it. Profiles are `dev`, `release`, `default` (no flag), `opt0`...`opt3`, `opts` and `optz`; `dev` and `release` by default.
@@ -204,22 +254,25 @@ A match is evidence about this Blood, this Clang, these flags and these cases, n
 |---|---|---|
 | `verifier` | `VerifierIdentity` | always |
 | `source_proof` | `ProofRecord`: each source's path and byte digest, verdicts, counts | always |
+| `front_end` | `FrontEnd`: the compiler's version, where it checked the files, how many signatures it compared, and every finding | always |
 | `review` | `ReviewRecord`: the certificate's byte digest and signing key id, signature status, each definition's status | always |
 | `build` | `BuildRecord` | `gate` |
 | `compiled_behavior` | the cited differential record's path, digest, key id, signature status, matched profile and subject | `gate --differential` |
-| `claims` | each record's claim: `source_proof`, `certificate`, `certificate_signature`, `build`, `build_sources`, `compiled_behavior` | always |
+| `claims` | each record's claim: `source_proof`, `front_end`, `certificate`, `certificate_signature`, `build`, `build_sources`, `compiled_behavior` | always |
 | `ci` | on GitHub Actions: repository, commit, ref, workflow, run id and attempt | on CI |
 | `created`, `hash` | RFC 3339 time; the certificate's digest algorithm | always |
 
 Each section carries its record's own `claim` and `scope`. The receipt is signed (optionally, `--sign`) under `bloodproof-receipt/1`.
 
-`verify-receipt` is the downstream check. It verifies the signature, then re-digests what it is given and compares with the records: the source files (all of them, and only them), `--cert`, `--artifact` and `--differential`. `--require-complete` requires that every compiled source was checked; `--require-compiled` requires a cited differential record. So a deploy step can insist that the artifact it ships is the one a passing, signed run built, from sources that were all proved, with a toolchain whose compiled behaviour was measured.
+`verify-receipt` is the downstream check. It verifies the signature, then re-digests what it is given and compares with the records: the source files (all of them, and only them), `--cert`, `--artifact` and `--differential`. `--require-complete` requires that every compiled source was checked; `--require-compiled` requires a cited differential record; `--require-front-end` requires that the compiler agreed with BloodProof's reading of the sources. So a deploy step can insist that the artifact it ships is the one a passing, signed run built, from sources that were all proved, with a toolchain whose compiled behaviour was measured.
 
 What a receipt does **not** say: that the artifact is correct. The proof covers the sources under the model; the build record says this artifact was built from exactly those sources with this toolchain; the differential record says this toolchain compiles the fixture's cases the way the model says. None of them checks the artifact's machine code.
 
 ## Limits and next steps
 
-- The subset: no loops (they would need loop invariants), `match`, structs, enums, strings, vectors, generics, effects or failures. Loops with `/// proof: invariant` annotations and structs of scalars are the natural next steps.
+- The subset: no structs or enums as values, strings, vectors, generics, methods, closures, effects, `loop`/`break`/`continue`, early exits from a loop, `try` blocks, `catch` on anything but a call, or errors that carry fields. Structs of scalars are the natural next step.
+- Loop invariants are written, not inferred. A loop without one is still checked, but nothing is known after it about what it assigns.
+- The front end compares what the compiler exposes (acceptance, the set of definitions, signatures), not bodies.
 - Claim rule 3 matches names, not resolved calls, in code BloodProof cannot parse. It errs towards claiming, so an unrelated local that shares a name with a function that has a `requires` makes its definition claimed.
 - Non-linear arithmetic can make Z3 return `unknown`. That is reported as `UNKNOWN` and refused; `--timeout` raises the per-obligation limit.
 - It proves the source only. It does not prove the Blood compiler's output, unlike Rattle's compiled-proof tier. The differential layer samples compiled behaviour on boundary cases of the same constructs; it is a test, not a proof, and it is about the toolchain, not the artifact.

@@ -11,7 +11,12 @@
 // * no integer conversion wraps silently (Blood wraps them without a trap);
 // * every call satisfies the callee's `requires`, for every input, not only
 //   for literal arguments (Blood's own checker stops there);
-// * every `assert` holds;
+// * every `assert` holds, and a loop's leading `assert`s (its invariant)
+//   hold on entry and after every pass through its body;
+// * a `while` loop decreases its `// proof: decreases` measure;
+// * a call's failure (`fails`) is handled: propagated by `?`, replaced by
+//   `??`, or caught. An `ensures` holds when the function returns, not when
+//   it fails (checked against the Blood compiler);
 // * every recursive call decreases a `/// proof: decreases` measure that
 //   stays non-negative, so recursion ends. Without this a function could
 //   "prove" any `ensures` by calling itself.
@@ -84,12 +89,17 @@ pub struct Program {
     index: Map<str, u64>
     edges: Vec<Vec<u64>>
     scc: Vec<u64>
+    errors: Vec<ErrorType>
+    /// Every error a `fails` clause can name, sorted: its index is its code.
+    tags: Vec<str>
 }
 
 pub fn Program.new(move modules: Vec<Module>) -> Program {
     let defs: Vec<Def> = Vec.new()
     let index: Map<str, u64> = Map.new()
+    let errors: Vec<ErrorType> = Vec.new()
     for m in move modules {
+        for e in m.errors { errors.push(e.clone()) }
         for d in move m.defs {
             let dd = d
             if index.contains(dd.qualname) {
@@ -100,12 +110,218 @@ pub fn Program.new(move modules: Vec<Module>) -> Program {
             defs.push(dd)
         }
     }
-    let p = Program { defs, index, edges: Vec.new(), scc: Vec.new() }
+    let p = Program { defs, index, edges: Vec.new(), scc: Vec.new(), errors, tags: Vec.new() }
+    let tags: Vec<str> = Vec.new()
+    for e in p.errors {
+        if e.variants.is_empty() { if !tags.contains(e.qualname) { tags.push(e.qualname.clone()) } }
+        for v in e.variants { if !tags.contains(v) { tags.push(v.clone()) } }
+    }
+    for d in p.defs {
+        for f in d.fails {
+            if p.error_type(f, d.ns).is_none() && !tags.contains(f) { tags.push(f.clone()) }
+        }
+    }
+    tags.sort()
+    p.tags = tags
     let edges: Vec<Vec<u64>> = Vec.new()
     for k in 0..p.defs.len() { edges.push(p.calls_of(k)) }
     p.edges = edges
     p.scc = tarjan(p.edges)
     p
+}
+
+// ---- errors ----------------------------------------------------------------------
+//
+// An error is a tag: a struct's qualified name, or an enum's qualified name
+// and variant. A `fails { E }` clause allows every tag of `E`; an error type
+// BloodProof has not seen (such as `std.Malformed`) is one opaque tag.
+
+pub fn Program.error_type(p: Program, name: str, ns: str) -> Option<ErrorType> {
+    let local = if ns.is_empty() { name.clone() } else { "$ns.$name" }
+    for e in p.errors { if e.qualname == local { return .Some(e.clone()) } }
+    for e in p.errors { if e.qualname == name { return .Some(e.clone()) } }
+    .None
+}
+
+/// The tags an error type, as written in `ns`, stands for.
+pub fn Program.tags_of(p: Program, name: str, ns: str) -> Vec<str> {
+    if p.error_type(name, ns) is .Some(e) {
+        if e.variants.is_empty() { return [e.qualname.clone()] }
+        return e.variants.clone()
+    }
+    // `E.V`: one variant of an enum.
+    let parts = name.split(".")
+    if parts.len() >= 2 {
+        let ty = std.text.join(parts.slice(0, parts.len() - 1), ".")
+        if p.error_type(ty, ns) is .Some(e) {
+            let v = "${e.qualname}.${parts[parts.len() - 1]}"
+            if e.variants.contains(v) { return [v] }
+            return Vec.new()
+        }
+    }
+    [name.clone()]
+}
+
+/// Every tag the definition's `fails` clause allows.
+pub fn Program.fail_tags(p: Program, di: u64) -> Vec<str> {
+    let d = p.defs[di]
+    let out: Vec<str> = Vec.new()
+    for f in d.fails { for t in p.tags_of(f, d.ns) { if !out.contains(t) { out.push(t.clone()) } } }
+    out
+}
+
+/// The tag a `fail` raises in definition `di`, or why it cannot be modelled.
+pub fn Program.fail_tag(p: Program, di: u64, error: str) -> (str, str) {
+    let allowed = p.fail_tags(di)
+    let tag = ""
+    if error.starts_with(".") {
+        for t in allowed {
+            if !t.ends_with(error) { continue }
+            if !tag.is_empty() { return ("", "`fail $error` could be more than one error") }
+            tag = t.clone()
+        }
+        if tag.is_empty() { return ("", "`fail $error` names no error in `fails`") }
+    } else {
+        let tags = p.tags_of(error, p.defs[di].ns)
+        if tags.len() != 1 { return ("", "`fail $error` needs one struct or one enum variant") }
+        tag = tags[0].clone()
+    }
+    if !allowed.contains(tag) { return ("", "`fail $error` is not in the `fails` clause") }
+    let plain = false
+    for e in p.errors { if e.plain.contains(tag) { plain = true } }
+    if !plain { return ("", "`fail $error` needs an error with no fields") }
+    (tag, "")
+}
+
+pub fn Program.tag_code(p: Program, tag: str) -> u64 {
+    for k in 0..p.tags.len() { if p.tags[k] == tag { return k } }
+    p.tags.len()
+}
+
+// ---- syntax walks ------------------------------------------------------------------
+
+/// Does the block leave its function early: `return`, `fail` or `?`?
+pub fn block_exits(b: Block) -> bool {
+    for s in b.stmts { if stmt_exits(s) { return true } }
+    if b.tail is .Some(t) { return expr_exits(t) }
+    false
+}
+
+priv fn stmt_exits(s: Stmt) -> bool {
+    match s {
+        .Return { .. } => true,
+        .Fail { .. } => true,
+        .Let { value, .. } => expr_exits(value),
+        .Assign { value, .. } => expr_exits(value),
+        .Assert { cond, .. } => expr_exits(cond),
+        .ExprStmt { expr, .. } => expr_exits(expr),
+        .For { lo, hi, body, .. } => expr_exits(lo) || expr_exits(hi) || block_exits(body),
+        .While { cond, body, .. } => expr_exits(cond) || block_exits(body),
+    }
+}
+
+priv fn expr_exits(e: Expr) -> bool {
+    match e {
+        .IntLit { .. } => false,
+        .BoolLit { .. } => false,
+        .Name { .. } => false,
+        .Unary { operand, .. } => expr_exits(operand),
+        .Binary { left, right, .. } => expr_exits(left) || expr_exits(right),
+        .If { cond, then, else_, .. } => {
+            if expr_exits(cond) || block_exits(then) { return true }
+            if else_ is .Some(b) { block_exits(b) } else { false }
+        }
+        .Call { args, .. } => {
+            for a in args { if expr_exits(a) { return true } }
+            false
+        }
+        .Method { receiver, args, .. } => {
+            if expr_exits(receiver) { return true }
+            for a in args { if expr_exits(a) { return true } }
+            false
+        }
+        .Block { block, .. } => block_exits(block),
+        .Try { .. } => true,
+        .Default { inner, fallback, .. } => expr_exits(inner) || expr_exits(fallback),
+        .Catch { inner, arms, .. } => {
+            if expr_exits(inner) { return true }
+            for a in arms {
+                let .Some(b) = a.body else { return true }
+                if block_exits(b) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Names assigned anywhere in the block (shadowed or not).
+pub fn assigned_in(b: Block, mut out: Vec<str>) {
+    for s in b.stmts {
+        match s {
+            .Assign { name, value, .. } => {
+                if !out.contains(name) { out.push(name.clone()) }
+                assigned_in_expr(value, mut out)
+            }
+            .Let { value, .. } => assigned_in_expr(value, mut out),
+            .Assert { cond, .. } => assigned_in_expr(cond, mut out),
+            .Return { value, .. } => { if value is .Some(v) { assigned_in_expr(v, mut out) } }
+            .ExprStmt { expr, .. } => assigned_in_expr(expr, mut out),
+            .Fail { .. } => (),
+            .For { body, .. } => assigned_in(body, mut out),
+            .While { body, .. } => assigned_in(body, mut out),
+        }
+    }
+    if b.tail is .Some(t) { assigned_in_expr(t, mut out) }
+}
+
+priv fn assigned_in_expr(e: Expr, mut out: Vec<str>) {
+    match e {
+        .If { then, else_, .. } => {
+            assigned_in(then, mut out)
+            if else_ is .Some(b) { assigned_in(b, mut out) }
+        }
+        .Block { block, .. } => assigned_in(block, mut out),
+        .Default { fallback, .. } => assigned_in_expr(fallback, mut out),
+        .Catch { arms, .. } => { for a in arms { if a.body is .Some(b) { assigned_in(b, mut out) } } }
+        _ => (),
+    }
+}
+
+/// The loop invariant: the `assert`s that open the body.
+pub fn leading_asserts(b: Block) -> Vec<Expr> {
+    let out: Vec<Expr> = Vec.new()
+    for s in b.stmts {
+        let .Assert { cond, .. } = s else { break }
+        out.push(cond.clone())
+    }
+    out
+}
+
+/// Does the block contain a loop, at any depth?
+pub fn block_has_loop(b: Block) -> bool {
+    for s in b.stmts {
+        let found = match s {
+            .For { .. } => true,
+            .While { .. } => true,
+            .Let { value, .. } => expr_has_loop(value),
+            .Assign { value, .. } => expr_has_loop(value),
+            .ExprStmt { expr, .. } => expr_has_loop(expr),
+            _ => false,
+        }
+        if found { return true }
+    }
+    if b.tail is .Some(t) { expr_has_loop(t) } else { false }
+}
+
+priv fn expr_has_loop(e: Expr) -> bool {
+    match e {
+        .If { then, else_, .. } => {
+            if block_has_loop(then) { return true }
+            if else_ is .Some(b) { block_has_loop(b) } else { false }
+        }
+        .Block { block, .. } => block_has_loop(block),
+        _ => false,
+    }
 }
 
 pub fn Program.resolve(p: Program, path: [str], ns: str) -> Option<u64> {
@@ -145,6 +361,16 @@ priv fn Program.walk_expr(p: Program, ns: str, e: Expr, mut found: Vec<u64>) {
             p.walk_expr(ns, receiver, mut found)
             for a in args { p.walk_expr(ns, a, mut found) }
         }
+        .Block { block, .. } => p.walk_block(ns, block, mut found),
+        .Try { inner, .. } => p.walk_expr(ns, inner, mut found),
+        .Default { inner, fallback, .. } => {
+            p.walk_expr(ns, inner, mut found)
+            p.walk_expr(ns, fallback, mut found)
+        }
+        .Catch { inner, arms, .. } => {
+            p.walk_expr(ns, inner, mut found)
+            for a in arms { if a.body is .Some(b) { p.walk_block(ns, b, mut found) } }
+        }
     }
 }
 
@@ -156,6 +382,17 @@ priv fn Program.walk_block(p: Program, ns: str, b: Block, mut found: Vec<u64>) {
             .Assert { cond, .. } => p.walk_expr(ns, cond, mut found),
             .Return { value, .. } => { if value is .Some(v) { p.walk_expr(ns, v, mut found) } }
             .ExprStmt { expr, .. } => p.walk_expr(ns, expr, mut found),
+            .Fail { .. } => (),
+            .For { lo, hi, body, .. } => {
+                p.walk_expr(ns, lo, mut found)
+                p.walk_expr(ns, hi, mut found)
+                p.walk_block(ns, body, mut found)
+            }
+            .While { cond, body, measure, .. } => {
+                p.walk_expr(ns, cond, mut found)
+                p.walk_block(ns, body, mut found)
+                if measure is .Some(m) { p.walk_expr(ns, m.expr, mut found) }
+            }
         }
     }
     if b.tail is .Some(t) { p.walk_expr(ns, t, mut found) }
@@ -323,12 +560,16 @@ pub fn tarjan(edges: [Vec<u64>]) -> Vec<u64> {
 pub struct State {
     scopes: Vec<Map<str, Val>>
     pc: str
+    /// Has the function left: returned or failed?
     ret: str
     ret_val: Option<str>
+    /// Has it failed? Then `tag` is the error's code.
+    fl: str
+    tag: Option<str>
 }
 
 priv fn top_state(move scopes: Vec<Map<str, Val>>) -> State {
-    State { scopes, pc: "true", ret: "false", ret_val: .None }
+    State { scopes, pc: "true", ret: "false", ret_val: .None, fl: "false", tag: .None }
 }
 
 pub fn State.lookup(st: State, name: str) -> Option<Val> {
@@ -373,6 +614,12 @@ pub struct FnVerifier {
     measure: Option<str>
     in_contract_of: Option<u64>
     fresh: u64
+    /// Set by `?`, `??` and `catch` for the call they wrap.
+    handling: bool
+    /// The failure flag and error code of the last call that can fail.
+    last_fail: str
+    last_tag: str
+    declared: Vec<str>
 }
 
 pub fn FnVerifier.new(p: Program, di: u64) -> FnVerifier {
@@ -396,6 +643,10 @@ pub fn FnVerifier.new(p: Program, di: u64) -> FnVerifier {
         measure: .None,
         in_contract_of: .None,
         fresh: 0u64,
+        handling: false,
+        last_fail: "",
+        last_tag: "",
+        declared: Vec.new(),
     }
 }
 
@@ -477,11 +728,16 @@ pub fn FnVerifier.build(mut v: FnVerifier, p: Program) fails { ModelError } {
         if tail.ty != "unit" && tail.ty != d.ret {
             fail model_err("the body returns ${tail.ty}, the signature says ${d.ret}", body.line, body.col)
         }
-        if tail.ty == "unit" && st.ret_val.is_none() { fail model_err("the body produces no value", body.line, body.col) }
+        let always_fails = tail.ty == "unit" && st.ret_val.is_none() && !d.fails.is_empty()
+        if tail.ty == "unit" && st.ret_val.is_none() && !always_fails { fail model_err("the body produces no value", body.line, body.col) }
         result = if st.ret_val is .Some(rv) {
             if tail.ty == "unit" { rv.clone() } else { mk_ite(st.ret, rv, tail.term) }
+        } else if always_fails {
+            if d.ret == "bool" { "false" } else { "0" }
         } else { tail.term.clone() }
     }
+    // An `ensures` holds when the function returns, not when it fails.
+    let returns = mk_not(st.fl)
 
     if d.post is .Some(e) {
         if d.ret == "unit" { fail model_err("`ensures` on a function with no result", e.contract.expr.line(), e.contract.expr.col()) }
@@ -492,7 +748,7 @@ pub fn FnVerifier.build(mut v: FnVerifier, p: Program) fails { ModelError } {
         v.in_contract_of = .Some(v.di)
         let post = v.eval(p, e.contract.expr, mut st2, "bool")?
         v.in_contract_of = .None
-        v.oblige("postcondition", "ensures { ${e.binder} => ${e.contract.text} }", e.contract.expr.line(), e.contract.expr.col(), "true", post.term, false)
+        v.oblige("postcondition", "ensures { ${e.binder} => ${e.contract.text} }", e.contract.expr.line(), e.contract.expr.col(), returns, post.term, false)
     }
 }
 
@@ -549,7 +805,279 @@ priv fn FnVerifier.exec_stmt(mut v: FnVerifier, p: Program, s: Stmt, mut st: Sta
             st.ret = v.bind(mk_or(st.ret, st.pc), "Bool")
         }
         .ExprStmt { expr, .. } => { let _ = v.eval(p, expr, mut st, "")? }
+        .Fail { line, col, error } => {
+            let (tag, why) = p.fail_tag(v.di, error)
+            if tag.is_empty() { fail model_err(why, line, col) }
+            v.fail_exit(mut st, "true", smt_int_text("${p.tag_code(tag)}"))
+        }
+        .For { line, col, var, lo, hi, inclusive, body } => v.exec_for(p, line, col, var, lo, hi, inclusive, body, mut st)?,
+        .While { line, col, cond, body, measure } => v.exec_while(p, line, col, cond, body, measure, mut st)?,
     }
+}
+
+// ---- failures ----------------------------------------------------------------------------
+
+/// Leave the function with the error `tag` wherever `cond` holds on the active path.
+priv fn FnVerifier.fail_exit(mut v: FnVerifier, mut st: State, cond: str, tag: str) {
+    let now = v.bind(mk_and(st.active(), cond), "Bool")
+    st.tag = .Some(if st.tag is .Some(old) { v.bind(mk_ite(now, tag, old), "Int") } else { tag.clone() })
+    st.fl = v.bind(mk_or(st.fl, now), "Bool")
+    st.ret = v.bind(mk_or(st.ret, now), "Bool")
+}
+
+/// `st` becomes `s1` where `c` holds and `s2` elsewhere; its own path stays.
+priv fn FnVerifier.merge(mut v: FnVerifier, mut st: State, c: str, s1: State, s2: State) {
+    for i in 0..st.scopes.len() {
+        let names = st.scopes[i].keys_view().to_vec()
+        for name in names {
+            let .Some(a) = s1.scopes[i].lookup(name) else { continue }
+            let .Some(b) = s2.scopes[i].lookup(name) else { continue }
+            let merged = if a.term == b.term { a.term.clone() } else { v.bind(mk_ite(c, a.term, b.term), sort_of(a.ty)) }
+            st.scopes[i].insert(name.clone(), Val { term: merged, ty: a.ty.clone() })
+        }
+    }
+    st.ret = if s1.ret == s2.ret { s1.ret.clone() } else { v.bind(mk_ite(c, s1.ret, s2.ret), "Bool") }
+    st.fl = if s1.fl == s2.fl { s1.fl.clone() } else { v.bind(mk_ite(c, s1.fl, s2.fl), "Bool") }
+    st.ret_val = if s1.ret_val is .Some(r1) {
+        if s2.ret_val is .Some(r2) { .Some(v.bind(mk_ite(c, r1, r2), sort_of(v.ret))) } else { .Some(r1.clone()) }
+    } else { s2.ret_val.clone() }
+    st.tag = if s1.tag is .Some(t1) {
+        if s2.tag is .Some(t2) { .Some(v.bind(mk_ite(c, t1, t2), "Int")) } else { .Some(t1.clone()) }
+    } else { s2.tag.clone() }
+}
+
+/// Evaluate the call a `?`, `??` or `catch` wraps; `last_fail` and
+/// `last_tag` then hold its failure flag and error code.
+priv fn FnVerifier.handled_call(mut v: FnVerifier, p: Program, inner: Expr, mut st: State) -> Val fails { ModelError } {
+    let .Call { line, col, path, args } = inner else { fail model_err("`?`, `??` and `catch` apply to a call", inner.line(), inner.col()) }
+    v.handling = true
+    v.last_fail = ""
+    let x = v.call(p, line, col, path, args, mut st)?
+    v.handling = false
+    if v.last_fail.is_empty() { fail model_err("`${std.text.join(path.clone(), ".")}` cannot fail", line, col) }
+    x
+}
+
+priv fn FnVerifier.try_expr(mut v: FnVerifier, p: Program, line: u64, col: u64, inner: Expr, mut st: State) -> Val fails { ModelError } {
+    if !v.record || v.in_contract_of.is_some() { fail model_err("`?` in a contract or a loop invariant", line, col) }
+    let x = v.handled_call(p, inner, mut st)?
+    let failed = v.last_fail.clone()
+    let tag = v.last_tag.clone()
+    v.fail_exit(mut st, failed, tag)
+    x
+}
+
+priv fn FnVerifier.default_expr(mut v: FnVerifier, p: Program, line: u64, col: u64, inner: Expr, fallback: Expr, mut st: State) -> Val fails { ModelError } {
+    let x = v.handled_call(p, inner, mut st)?
+    let failed = v.last_fail.clone()
+    let s1 = st.clone()
+    s1.pc = v.bind(mk_and(st.pc, failed), "Bool")
+    let fb = v.eval(p, fallback, mut s1, x.ty)?
+    if fb.ty != x.ty && fb.ty != "unit" { fail model_err("`??` between ${x.ty} and ${fb.ty}", line, col) }
+    let s2 = st.clone()
+    v.merge(mut st, failed, s1, s2)
+    if fb.ty == "unit" { return x }
+    Val { term: v.bind(mk_ite(failed, fb.term, x.term), sort_of(x.ty)), ty: x.ty.clone() }
+}
+
+priv fn FnVerifier.catch_expr(mut v: FnVerifier, p: Program, line: u64, col: u64, inner: Expr, arms: [CatchArm], mut st: State) -> Val fails { ModelError } {
+    let .Call { path, .. } = inner else { fail model_err("`catch` applies to a call", inner.line(), inner.col()) }
+    let .Some(ci) = p.resolve(path, v.ns) else { fail model_err("call to `${std.text.join(path.clone(), ".")}`, which is not defined in the files given", line, col) }
+    let x = v.handled_call(p, inner, mut st)?
+    let failed = v.last_fail.clone()
+    let tag = v.last_tag.clone()
+    let all = p.fail_tags(ci)
+    let covered: Vec<str> = Vec.new()
+    let taken = "false"
+    let base = st.clone()
+    base.pc = v.bind(mk_and(st.pc, mk_not(failed)), "Bool")
+    let value = x.term.clone()
+    for a in arms {
+        let tags = if a.error == "_" { all.clone() } else { p.tags_of(a.error, v.ns) }
+        let hits: Vec<str> = Vec.new()
+        for t in tags {
+            if !all.contains(t) { fail model_err("`catch` arm `${a.error}`: `${p.defs[ci].qualname}` does not raise it", a.line, a.col) }
+            hits.push("(= $tag ${smt_int_text("${p.tag_code(t)}")})")
+            if !covered.contains(t) { covered.push(t.clone()) }
+        }
+        let hit = if hits.is_empty() { "false" } else if hits.len() == 1 { hits[0].clone() } else { "(or ${std.text.join(hits, " ")})" }
+        let c = v.bind(mk_and(failed, mk_and(hit, mk_not(taken))), "Bool")
+        taken = v.bind(mk_or(taken, hit), "Bool")
+        let s = st.clone()
+        s.pc = v.bind(mk_and(st.pc, c), "Bool")
+        let out = unit_val()
+        if a.body is .Some(b) {
+            out = v.exec_block(p, b, mut s, x.ty)?
+            if out.ty != x.ty && out.ty != "unit" { fail model_err("`catch` arm gives ${out.ty}, the call gives ${x.ty}", a.line, a.col) }
+        } else {
+            v.fail_exit(mut s, "true", tag)
+        }
+        let next = st.clone()
+        v.merge(mut next, c, s, base)
+        base = next
+        if out.ty != "unit" { value = v.bind(mk_ite(c, out.term, value), sort_of(x.ty)) }
+    }
+    for t in all {
+        if !covered.contains(t) { fail model_err("a `catch` that does not handle `$t` (Blood refuses it too)", line, col) }
+    }
+    let s2 = st.clone()
+    v.merge(mut st, "true", base, s2)
+    Val { term: value, ty: x.ty.clone() }
+}
+
+// ---- loops -----------------------------------------------------------------------------------
+//
+// A loop's invariant is the run of `assert`s that opens its body: Blood checks
+// them at the start of every pass, and BloodProof proves them for every pass
+// at once. It proves that they hold every time the loop is about to test
+// whether to go on (on entry, and after each pass), which is a little more
+// than Blood checks. It then reasons about the loop from any such state: the
+// variables the body assigns get fresh values that satisfy the invariant,
+// the body runs once, and the invariant must hold again. The state after the
+// loop is another set of fresh values, known only to satisfy the invariant
+// and the loop's stop condition. (It must be separate: a fact that the loop
+// has stopped would contradict the pass through the body.) A `for` over a
+// range always stops; a `while` needs `// proof: decreases <expr>`.
+
+/// The invariant, evaluated without obligations: at the states where the
+/// loop tests whether to go on, the asserts are not run, only reasoned about.
+priv fn FnVerifier.holds(mut v: FnVerifier, p: Program, conds: [Expr], mut st: State) -> str fails { ModelError } {
+    let saved = v.record
+    v.record = false
+    let terms: Vec<str> = Vec.new()
+    for c in conds {
+        let x = v.eval(p, c, mut st, "bool")?
+        if x.ty != "bool" { fail model_err("`assert` needs a bool", c.line(), c.col()) }
+        terms.push(x.term.clone())
+    }
+    v.record = saved
+    if terms.is_empty() { "true" } else if terms.len() == 1 { terms[0].clone() } else { "(and ${std.text.join(terms, " ")})" }
+}
+
+/// The state at any test of the loop: each variable the body assigns gets a fresh value.
+priv fn FnVerifier.havoc(mut v: FnVerifier, body: Block, st: State) -> State {
+    let names: Vec<str> = Vec.new()
+    assigned_in(body, mut names)
+    let out = st.clone()
+    for name in names {
+        let n = out.scopes.len()
+        for k in 0..n {
+            let i = n - 1 - k
+            if out.scopes[i].lookup(name) is .Some(old) {
+                v.fresh = v.fresh + 1
+                let h = "|h:${v.fresh}|"
+                v.decls.push("(declare-const $h ${sort_of(old.ty)})")
+                if is_int(old.ty) { v.facts.push(in_range(h, old.ty)) }
+                out.scopes[i].insert(name.clone(), Val { term: h, ty: old.ty.clone() })
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn with_var(st: State, var: str, term: str, ty: str) -> State {
+    let out = st.clone()
+    let m: Map<str, Val> = Map.new()
+    m.insert(var.clone(), Val { term: term.clone(), ty: ty.clone() })
+    out.scopes.push(m)
+    out
+}
+
+priv fn FnVerifier.exec_for(mut v: FnVerifier, p: Program, line: u64, col: u64, var: str, lo: Expr, hi: Expr, inclusive: bool, body: Block, mut st: State) fails { ModelError } {
+    if block_exits(body) { fail model_err("`return`, `fail` or `?` inside a loop", line, col) }
+    let lv = unit_val()
+    let hv = unit_val()
+    if is_untyped(lo) && !is_untyped(hi) {
+        hv = v.eval(p, hi, mut st, "")?
+        lv = v.eval(p, lo, mut st, hv.ty)?
+    } else {
+        lv = v.eval(p, lo, mut st, "")?
+        hv = v.eval(p, hi, mut st, lv.ty)?
+    }
+    if !is_int(lv.ty) || lv.ty != hv.ty { fail model_err("a `for` range needs two integers of one type", line, col) }
+    let ty = lv.ty.clone()
+    let a = v.bind(lv.term, "Int")
+    let b = v.bind(hv.term, "Int")
+    let end = if inclusive { v.bind("(+ $b 1)", "Int") } else { b.clone() }
+    let top = v.bind(mk_ite("(>= $a $end)", a, end), "Int")
+    let inv = leading_asserts(body)
+    let entry = with_var(st, var, a, ty)
+    v.oblige("invariant", "loop invariant (the leading `assert`s) holds on entry", line, col, st.active(), v.holds(p, inv, mut entry)?, false)
+    let head = v.havoc(body, st)
+    v.fresh = v.fresh + 1
+    let k = "|k:${v.fresh}|"
+    v.decls.push("(declare-const $k Int)")
+    let at_head = st.active()
+    v.facts.push(mk_implies(at_head, "(and (<= $a $k) (<= $k $top))"))
+    let hs = with_var(head, var, k, ty)
+    v.facts.push(mk_implies(at_head, v.holds(p, inv, mut hs)?))
+    let it = with_var(head, var, k, ty)
+    it.pc = v.bind(mk_and(it.pc, "(< $k $end)"), "Bool")
+    let _ = v.exec_block(p, body, mut it, "")?
+    let _ = it.scopes.pop() catch { _ => Map.new<str, Val>() }
+    let next = with_var(it, var, v.bind("(+ $k 1)", "Int"), ty)
+    v.oblige("invariant", "loop invariant (the leading `assert`s) holds after each pass", line, col, it.active(), v.holds(p, inv, mut next)?, false)
+    // After the loop: the invariant, with the counter at the end of the range.
+    let exit = v.havoc(body, st)
+    v.fresh = v.fresh + 1
+    let ke = "|k:${v.fresh}|"
+    v.decls.push("(declare-const $ke Int)")
+    let es = with_var(exit, var, ke, ty)
+    v.facts.push(mk_implies(at_head, mk_and("(= $ke $top)", v.holds(p, inv, mut es)?)))
+    st.scopes = exit.scopes.clone()
+}
+
+priv fn FnVerifier.exec_while(mut v: FnVerifier, p: Program, line: u64, col: u64, cond: Expr, body: Block, measure: Option<Contract>, mut st: State) fails { ModelError } {
+    if block_exits(body) { fail model_err("`return`, `fail` or `?` inside a loop", line, col) }
+    let inv = leading_asserts(body)
+    let entry = st.clone()
+    v.oblige("invariant", "loop invariant (the leading `assert`s) holds on entry", line, col, st.active(), v.holds(p, inv, mut entry)?, false)
+    let head = v.havoc(body, st)
+    let at_head = st.active()
+    let hs = head.clone()
+    v.facts.push(mk_implies(at_head, v.holds(p, inv, mut hs)?))
+    // The condition runs at every test, so its own traps are obligations there.
+    let hc = head.clone()
+    let cv = v.eval(p, cond, mut hc, "bool")?
+    if cv.ty != "bool" { fail model_err("`while` needs a bool condition", cond.line(), cond.col()) }
+    let c = v.bind(cv.term, "Bool")
+    let m0 = ""
+    if measure is .Some(m) {
+        let ms = head.clone()
+        let saved = v.record
+        v.record = false
+        let mv = v.eval(p, m.expr, mut ms, "")?
+        v.record = saved
+        if !is_int(mv.ty) { fail model_err("a `decreases` measure must be an integer", m.expr.line(), m.expr.col()) }
+        m0 = v.bind(mv.term, "Int")
+    }
+    let it = head.clone()
+    it.pc = v.bind(mk_and(it.pc, c), "Bool")
+    let _ = v.exec_block(p, body, mut it, "")?
+    let next = it.clone()
+    v.oblige("invariant", "loop invariant (the leading `assert`s) holds after each pass", line, col, it.active(), v.holds(p, inv, mut next)?, false)
+    // After the loop: the invariant, and the condition is false.
+    let exit = v.havoc(body, st)
+    let xs = exit.clone()
+    let inv_exit = v.holds(p, inv, mut xs)?
+    let xc = exit.clone()
+    let saved = v.record
+    v.record = false
+    let stop = v.eval(p, cond, mut xc, "bool")?
+    v.record = saved
+    v.facts.push(mk_implies(at_head, mk_and(inv_exit, mk_not(stop.term))))
+    if measure is .Some(m) {
+        let ms = it.clone()
+        let saved = v.record
+        v.record = false
+        let mv = v.eval(p, m.expr, mut ms, "")?
+        v.record = saved
+        v.oblige("termination", "`while` loop decreases `${m.text}` and keeps it >= 0", line, col, it.active(), "(and (>= $m0 0) (< ${mv.term} $m0))", false)
+    } else {
+        v.oblige("termination", "`while` loop ends: add `// proof: decreases <expr>` on the line before it", line, col, it.active(), "false", true)
+    }
+    st.scopes = exit.scopes.clone()
 }
 
 // ---- expressions ------------------------------------------------------------------------
@@ -596,6 +1124,10 @@ pub fn FnVerifier.eval(mut v: FnVerifier, p: Program, e: Expr, mut st: State, ex
             v.call(p, line, col, path, args, mut st)?
         }
         .Method { line, col, receiver, name, args } => v.convert(p, line, col, receiver, name, args, mut st)?,
+        .Block { block, .. } => v.exec_block(p, block, mut st, expected)?,
+        .Try { line, col, inner } => v.try_expr(p, line, col, inner, mut st)?,
+        .Default { line, col, inner, fallback } => v.default_expr(p, line, col, inner, fallback, mut st)?,
+        .Catch { line, col, inner, arms } => v.catch_expr(p, line, col, inner, arms, mut st)?,
     }
 }
 
@@ -673,19 +1205,7 @@ priv fn FnVerifier.if_expr(mut v: FnVerifier, p: Program, line: u64, col: u64, c
     let s2 = st.clone()
     s2.pc = v.bind(mk_and(st.pc, mk_not(c)), "Bool")
     let v2 = if else_ is .Some(b) { v.exec_block(p, b, mut s2, expected)? } else { unit_val() }
-    for i in 0..st.scopes.len() {
-        let names = st.scopes[i].keys_view().to_vec()
-        for name in names {
-            let .Some(a) = s1.scopes[i].lookup(name) else { continue }
-            let .Some(b) = s2.scopes[i].lookup(name) else { continue }
-            let merged = if a.term == b.term { a.term.clone() } else { v.bind(mk_ite(c, a.term, b.term), sort_of(a.ty)) }
-            st.scopes[i].insert(name.clone(), Val { term: merged, ty: a.ty.clone() })
-        }
-    }
-    st.ret = v.bind(mk_ite(c, s1.ret, s2.ret), "Bool")
-    st.ret_val = if s1.ret_val is .Some(r1) {
-        if s2.ret_val is .Some(r2) { .Some(v.bind(mk_ite(c, r1, r2), sort_of(v.ret))) } else { .Some(r1.clone()) }
-    } else { s2.ret_val.clone() }
+    v.merge(mut st, c, s1, s2)
     if v1.ty == "unit" && v2.ty == "unit" { return unit_val() }
     // A branch that returns early has no value.
     if v1.ty == "unit" { return v2 }
@@ -705,6 +1225,18 @@ priv fn FnVerifier.convert(mut v: FnVerifier, p: Program, line: u64, col: u64, r
     Val { term: v.bind(wrap_term(t, target), "Int"), ty: target }
 }
 
+priv fn FnVerifier.declare_named(mut v: FnVerifier, sym: str, doms: [str], sort: str) -> str {
+    if !v.declared.contains(sym) {
+        v.declared.push(sym.clone())
+        if doms.is_empty() {
+            v.decls.push("(declare-const $sym $sort)")
+        } else {
+            v.decls.push("(declare-fun $sym (${std.text.join(doms.to_vec(), " ")}) $sort)")
+        }
+    }
+    sym.clone()
+}
+
 priv fn FnVerifier.declare_fun(mut v: FnVerifier, p: Program, ci: u64) -> str {
     let cd = p.defs[ci]
     let sym = "|fn:${cd.qualname}|"
@@ -722,6 +1254,8 @@ priv fn FnVerifier.declare_fun(mut v: FnVerifier, p: Program, ci: u64) -> str {
 }
 
 priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path: [str], args: [Expr], mut st: State) -> Val fails { ModelError } {
+    let handled = v.handling
+    v.handling = false
     let name = std.text.join(path.to_vec(), ".")
     let .Some(ci) = p.resolve(path, v.ns) else { fail model_err("call to `$name`, which is not defined in the files given", line, col) }
     let cd = p.defs[ci]
@@ -776,6 +1310,24 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
         }
     }
 
+    let failed = ""
+    if !cd.fails.is_empty() {
+        if !handled { fail model_err("call to `$name`, which can fail: handle it with `?`, `??` or `catch`", line, col) }
+        let doms: Vec<str> = Vec.new()
+        for prm in cd.params { doms.push(sort_of(prm.ty)) }
+        let fsym = v.declare_named("|fails:${cd.qualname}|", doms, "Bool")
+        let tsym = v.declare_named("|error:${cd.qualname}|", doms, "Int")
+        let fapp = if atoms.is_empty() { fsym } else { "($fsym ${std.text.join(atoms, " ")})" }
+        let tapp = if atoms.is_empty() { tsym } else { "($tsym ${std.text.join(atoms, " ")})" }
+        failed = v.define("f", fapp, "Bool")
+        let tag = v.define("e", tapp, "Int")
+        let codes: Vec<str> = Vec.new()
+        for t in p.fail_tags(ci) { codes.push("(= $tag ${smt_int_text("${p.tag_code(t)}")})") }
+        let one_of = if codes.is_empty() { "false" } else if codes.len() == 1 { codes[0].clone() } else { "(or ${std.text.join(codes, " ")})" }
+        v.facts.push(mk_implies(failed, one_of))
+        v.last_fail = failed.clone()
+        v.last_tag = tag
+    }
     if cd.ret == "unit" { return unit_val() }
     let sym = v.declare_fun(p, ci)
     let app = if atoms.is_empty() { sym } else { "($sym ${std.text.join(atoms, " ")})" }
@@ -790,7 +1342,9 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
         let st2 = top_state([arg_env.clone(), inner])
         let post = v.eval(p, e.contract.expr, mut st2, "bool")?
         v.record = saved
-        v.facts.push(mk_implies(req_atom, post.term))
+        // A call that fails promises nothing.
+        let returned = if failed.is_empty() { req_atom.clone() } else { mk_and(req_atom, mk_not(failed)) }
+        v.facts.push(mk_implies(returned, post.term))
     }
     v.calls.push(CallRec { callee: ci, args: atoms, result: result.clone(), req: req_atom })
     Val { term: result, ty: cd.ret.clone() }

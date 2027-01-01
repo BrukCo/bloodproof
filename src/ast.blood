@@ -14,6 +14,23 @@ pub enum Expr {
     /// resolved as a method call when `x` is a local.
     Call { line: u64, col: u64, path: Vec<str>, args: Vec<Expr> }
     Method { line: u64, col: u64, receiver: Expr, name: str, args: Vec<Expr> }
+    /// `{ stmts; tail }`: what a `match` becomes (see `Parser.match_expr`).
+    Block { line: u64, col: u64, block: Block }
+    /// `call?`: propagate the callee's failure.
+    Try { line: u64, col: u64, inner: Expr }
+    /// `call ?? fallback`: the fallback when the callee fails.
+    Default { line: u64, col: u64, inner: Expr, fallback: Expr }
+    /// `call catch { arms }`: one arm per error, or `_`.
+    Catch { line: u64, col: u64, inner: Expr, arms: Vec<CatchArm> }
+}
+
+pub struct CatchArm {
+    line: u64
+    col: u64
+    /// The error as written (`E.V`, `E`), or `_`.
+    error: str
+    /// `None` for `=> ?`: propagate it.
+    body: Option<Block>
 }
 
 pub struct Block {
@@ -30,6 +47,12 @@ pub enum Stmt {
     Assert { line: u64, col: u64, cond: Expr }
     Return { line: u64, col: u64, value: Option<Expr> }
     ExprStmt { line: u64, col: u64, expr: Expr }
+    /// `fail E {}`, `fail E.V` or `fail .V`: `error` as written.
+    Fail { line: u64, col: u64, error: str }
+    /// `for var in lo..hi` (or `lo..=hi`). Leading `assert`s are the invariant.
+    For { line: u64, col: u64, var: str, lo: Expr, hi: Expr, inclusive: bool, body: Block }
+    /// `while cond { }`, with `// proof: decreases <expr>` on the line before.
+    While { line: u64, col: u64, cond: Expr, body: Block, measure: Option<Contract> }
 }
 
 pub struct Contract {
@@ -74,11 +97,23 @@ pub struct Def {
     /// `@overflow(wrap)`
     wrap: bool
     unsupported_signature: Option<str>
+    /// The `fails { ... }` error types, as written.
+    fails: Vec<str>
+}
+
+/// A `struct` or `enum` that a `fails` clause may name. `variants` is empty
+/// for a struct; `plain` lists the variants (or, for a struct, the struct
+/// itself) that carry no fields and so can be raised by `fail`.
+pub struct ErrorType {
+    qualname: str
+    variants: Vec<str>
+    plain: Vec<str>
 }
 
 pub struct Module {
     file: str
     defs: Vec<Def>
+    errors: Vec<ErrorType>
 }
 
 pub fn Expr.line(e: Expr) -> u64 {
@@ -91,6 +126,10 @@ pub fn Expr.line(e: Expr) -> u64 {
         .If { line, .. } => line,
         .Call { line, .. } => line,
         .Method { line, .. } => line,
+        .Block { line, .. } => line,
+        .Try { line, .. } => line,
+        .Default { line, .. } => line,
+        .Catch { line, .. } => line,
     }
 }
 
@@ -104,6 +143,10 @@ pub fn Expr.col(e: Expr) -> u64 {
         .If { col, .. } => col,
         .Call { col, .. } => col,
         .Method { col, .. } => col,
+        .Block { col, .. } => col,
+        .Try { col, .. } => col,
+        .Default { col, .. } => col,
+        .Catch { col, .. } => col,
     }
 }
 
@@ -114,6 +157,9 @@ pub fn Stmt.line(s: Stmt) -> u64 {
         .Assert { line, .. } => line,
         .Return { line, .. } => line,
         .ExprStmt { line, .. } => line,
+        .Fail { line, .. } => line,
+        .For { line, .. } => line,
+        .While { line, .. } => line,
     }
 }
 
@@ -124,6 +170,9 @@ pub fn Stmt.col(s: Stmt) -> u64 {
         .Assert { col, .. } => col,
         .Return { col, .. } => col,
         .ExprStmt { col, .. } => col,
+        .Fail { col, .. } => col,
+        .For { col, .. } => col,
+        .While { col, .. } => col,
     }
 }
 

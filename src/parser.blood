@@ -6,10 +6,13 @@
 // listed as trusted) when something claims it, and listed as unclaimed when
 // nothing does (see `Program.claims`).
 //
-// Proof annotations are `///` doc comments, so annotated files stay valid Blood:
+// Proof annotations are comments, so annotated files stay valid Blood. On an
+// item they are `///` doc comments; Blood refuses `///` inside a body, so a
+// `while` loop's measure is a plain comment on the line before it:
 //
 //     /// proof: decreases n
 //     /// proof: trusted <reason>
+//     // proof: decreases n - i
 namespace bloodproof
 
 pub struct Unsupported {
@@ -23,6 +26,8 @@ pub struct Parser {
     i: u64
     file: str
     body_started: bool
+    /// Names for the scrutinees of desugared `match`es.
+    fresh: u64
 }
 
 pub struct Attr {
@@ -45,13 +50,9 @@ priv fn harmless_attr(text: str) -> bool {
 /// Keywords outside the subset, and how to name them in a refusal.
 priv fn unsupported_keyword(text: str) -> str {
     match text {
-        "match" => "`match`",
-        "loop" => "`loop`",
-        "while" => "`while` loops",
-        "for" => "`for` loops",
-        "try" => "`try`/`catch`",
+        "loop" => "`loop` (write a `for` or `while` loop)",
+        "try" => "`try` blocks (use `?`, `??` or `catch` on a call)",
         "defer" => "`defer`",
-        "fail" => "`fail`",
         "provide" => "`provide`",
         "break" => "`break`",
         "continue" => "`continue`",
@@ -82,7 +83,7 @@ pub fn trim_text(s: str) -> str { s.trim() }
 
 /// Parse one file's source. `file` names it in messages and certificates.
 pub fn parse_source(file: str, src: str) -> Module fails { LexError } {
-    let p = Parser { t: lex(src)?, i: 0u64, file: file.clone(), body_started: false }
+    let p = Parser { t: lex(src)?, i: 0u64, file: file.clone(), body_started: false, fresh: 0u64 }
     p.module()
 }
 
@@ -199,11 +200,44 @@ priv fn empty_def(name: str, ns: str, file: str, line: u64, kind: str) -> Def {
         body: .None,
         wrap: false,
         unsupported_signature: .None,
+        fails: Vec.new(),
     }
+}
+
+/// A `struct` or `enum` item read as an error type, from its keyword on.
+priv fn error_type(ns: str, toks: [Token]) -> Option<ErrorType> {
+    if toks.len() < 2 || toks[1].kind != Kind.Ident { return .None }
+    let qualname = qualify(ns, toks[1].text)
+    let out = ErrorType { qualname: qualname.clone(), variants: Vec.new(), plain: Vec.new() }
+    if toks.len() > 2 && toks[2].text == "<" { return .Some(out) }
+    let open = 2u64
+    loop {
+        if open >= toks.len() || toks[open].text == "{" { break }
+        open = open + 1
+    }
+    if toks[0].text == "struct" {
+        if open >= toks.len() || (open + 1 < toks.len() && toks[open + 1].text == "}") { out.plain.push(qualname.clone()) }
+        return .Some(out)
+    }
+    let depth = 0u64
+    for k in open..toks.len() {
+        let t = toks[k]
+        if is_open(t) { depth = depth + 1 }
+        if is_close(t) { depth = if depth > 0 { depth - 1 } else { 0u64 } }
+        if depth != 1 || t.kind != Kind.Ident || is_open(t) { continue }
+        let prev = toks[k - 1]
+        if !(prev.text == "{" || prev.text == "," || t.nl_before) { continue }
+        let v = "$qualname.${t.text}"
+        out.variants.push(v.clone())
+        let next = if k + 1 < toks.len() { toks[k + 1].text.clone() } else { "}" }
+        if next != "{" && next != "(" { out.plain.push(v) }
+    }
+    .Some(out)
 }
 
 pub fn Parser.module(mut p: Parser) -> Module {
     let defs: Vec<Def> = Vec.new()
+    let errors: Vec<ErrorType> = Vec.new()
     let ns = ""
     let docs: Vec<Token> = Vec.new()
     let attrs: Vec<Attr> = Vec.new()
@@ -251,9 +285,13 @@ pub fn Parser.module(mut p: Parser) -> Module {
             defs.push(p.fn_def(ns, docs, attrs, start))
         } else {
             let kw = p.tok(0u64)
+            let kw_at = p.i
             let keyword = kw.text.clone()
             let name = if p.kind(1u64) == Kind.Ident { p.text(1u64) } else { keyword.clone() }
             p.skip_item(kw_index)
+            if keyword == "struct" || keyword == "enum" {
+                if error_type(ns, p.t.slice(kw_at, p.i)) is .Some(e) { errors.push(e) }
+            }
             if !data_item(keyword) {
                 let d = empty_def(name, ns, p.file, kw.line, keyword)
                 d.item_tokens = p.t.slice(start, p.i)
@@ -273,7 +311,7 @@ pub fn Parser.module(mut p: Parser) -> Module {
         attrs.clear()
         has_start = false
     }
-    Module { file: p.file.clone(), defs }
+    Module { file: p.file.clone(), defs, errors }
 }
 
 pub struct Directives {
@@ -309,7 +347,7 @@ pub fn directives(file: str, docs: [Token]) -> Directives fails { Unsupported } 
             let toks = try { lex_from(src, doc.line, doc.col)? } catch {
                 LexError { message, .. } => { fail unsupported_at(message, doc) }
             }
-            let sub = Parser { t: toks, i: 0u64, file: file.clone(), body_started: false }
+            let sub = Parser { t: toks, i: 0u64, file: file.clone(), body_started: false, fresh: 0u64 }
             let e = sub.expr()?
             if !sub.eof() { fail unsupported_at("unexpected text after the `decreases` measure", sub.tok(0u64)) }
             measure = .Some(Contract { expr: e, text: src })
@@ -380,8 +418,16 @@ priv fn Parser.fn_parts(mut p: Parser, mut d: Def, docs: [Token], attrs: [Attr],
     loop {
         if p.at("{") { break }
         if p.at("needs") { fail unsupported_at("effects (`needs`)", p.tok(0u64)) }
-        if p.at("fails") { fail unsupported_at("failures (`fails`)", p.tok(0u64)) }
-        if p.at("requires") {
+        if p.at("fails") {
+            let _ = p.advance()
+            let _ = p.expect("{")?
+            loop {
+                if p.at("}") { break }
+                d.fails.push(p.path()?)
+                if !p.at("}") { let _ = p.expect(",")? }
+            }
+            let _ = p.expect("}")?
+        } else if p.at("requires") {
             let _ = p.advance()
             let s = p.i
             let e = p.expr()?
@@ -429,7 +475,19 @@ pub fn Parser.block(mut p: Parser) -> Block fails { Unsupported } {
         if t.kind == Kind.Ident && !unsupported_keyword(t.text).is_empty() {
             fail unsupported_at(unsupported_keyword(t.text), t)
         }
-        if p.at("let") {
+        if t.kind == Kind.Doc {
+            if !t.text.starts_with("//proof:") { fail unsupported_at("a doc comment inside a body", t) }
+            let _ = p.advance()
+            if !p.at("while") { fail unsupported_at("a `// proof:` comment in a body must come right before a `while` loop", t) }
+            let m = loop_measure(p.file, t)?
+            stmts.push(p.while_stmt(.Some(m))?)
+        } else if p.at("while") {
+            stmts.push(p.while_stmt(.None)?)
+        } else if p.at("for") {
+            stmts.push(p.for_stmt()?)
+        } else if p.at("fail") {
+            stmts.push(p.fail_stmt()?)
+        } else if p.at("let") {
             let _ = p.advance()
             if p.kind(0u64) != Kind.Ident { fail unsupported_at("pattern `let`", p.tok(0u64)) }
             let name = p.advance().text
@@ -479,7 +537,237 @@ pub fn Parser.block(mut p: Parser) -> Block fails { Unsupported } {
 
 // ---- expressions ------------------------------------------------------------
 
-pub fn Parser.expr(mut p: Parser) -> Expr fails { Unsupported } { p.or_expr()? }
+/// `a ?? b` binds more loosely than `||`, and `catch` closes a whole
+/// expression (both checked against the Blood compiler).
+pub fn Parser.expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let e = p.default_expr()?
+    if p.at("catch") && !p.nl(0u64) { return p.catch_arms(e)? }
+    e
+}
+
+priv fn Parser.default_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.or_expr()?
+    if p.continues("??") {
+        let t = p.advance()
+        let right = p.default_expr()?
+        return Expr.Default { line: t.line, col: t.col, inner: left, fallback: right }
+    }
+    left
+}
+
+priv fn Parser.catch_arms(mut p: Parser, move inner: Expr) -> Expr fails { Unsupported } {
+    let t = p.expect("catch")?
+    let _ = p.expect("{")?
+    let arms: Vec<CatchArm> = Vec.new()
+    loop {
+        if p.at("}") { break }
+        let at = p.tok(0u64)
+        let error = if p.at("_") {
+            let _ = p.advance()
+            "_"
+        } else { p.path()? }
+        if p.at("{") {
+            let _ = p.advance()
+            if p.at("..") { let _ = p.advance() }
+            let _ = p.expect("}")?
+        }
+        if p.at("|") { fail unsupported_at("`|` in a `catch` arm", p.tok(0u64)) }
+        let _ = p.expect("=>")?
+        let body: Option<Block> = if p.at("?") {
+            let _ = p.advance()
+            .None
+        } else { .Some(p.arm_body()?) }
+        arms.push(CatchArm { line: at.line, col: at.col, error, body })
+        if p.at(",") { let _ = p.advance() }
+    }
+    let _ = p.expect("}")?
+    Expr.Catch { line: t.line, col: t.col, inner, arms }
+}
+
+/// An arm's body: a block, or one expression.
+priv fn Parser.arm_body(mut p: Parser) -> Block fails { Unsupported } {
+    if p.at("{") { return p.block()? }
+    let e = p.expr()?
+    Block { line: e.line(), col: e.col(), stmts: Vec.new(), tail: .Some(e) }
+}
+
+// ---- statements beyond `let`: loops and `fail` --------------------------------
+
+/// `// proof: decreases <expr>` before a `while`.
+priv fn loop_measure(file: str, t: Token) -> Contract fails { Unsupported } {
+    let rest = t.text[8..t.text.len()].trim()
+    if !rest.starts_with("decreases") {
+        fail unsupported_at("unknown loop annotation `$rest` (use `// proof: decreases <expr>`)", t)
+    }
+    let src = rest[9..rest.len()].trim()
+    let toks = try { lex_from(src, t.line, t.col)? } catch {
+        LexError { message, .. } => { fail unsupported_at(message, t) }
+    }
+    let sub = Parser { t: toks, i: 0u64, file: file.clone(), body_started: false, fresh: 0u64 }
+    let e = sub.expr()?
+    if !sub.eof() { fail unsupported_at("unexpected text after the `decreases` measure", sub.tok(0u64)) }
+    Contract { expr: e, text: src }
+}
+
+priv fn Parser.while_stmt(mut p: Parser, move measure: Option<Contract>) -> Stmt fails { Unsupported } {
+    let t = p.expect("while")?
+    let cond = p.expr()?
+    let body = p.block()?
+    Stmt.While { line: t.line, col: t.col, cond, body, measure }
+}
+
+priv fn Parser.for_stmt(mut p: Parser) -> Stmt fails { Unsupported } {
+    let t = p.expect("for")?
+    if p.at("mut") { fail unsupported_at("`for ... in mut`", p.tok(0u64)) }
+    let var = p.ident()?.text
+    let _ = p.expect("in")?
+    let lo = p.or_expr()?
+    let inclusive = p.at("..=")
+    if !inclusive && !p.at("..") { fail unsupported_at("`for` over anything but a range `a..b` or `a..=b`", p.tok(0u64)) }
+    let _ = p.advance()
+    let hi = p.or_expr()?
+    let body = p.block()?
+    Stmt.For { line: t.line, col: t.col, var, lo, hi, inclusive, body }
+}
+
+/// `fail E {}`, `fail E.V` or `fail .V`, with no fields.
+priv fn Parser.fail_stmt(mut p: Parser) -> Stmt fails { Unsupported } {
+    let t = p.expect("fail")?
+    let error = if p.at(".") {
+        let _ = p.advance()
+        ".${p.ident()?.text}"
+    } else { p.path()? }
+    if p.at("{") && !p.nl(0u64) {
+        let _ = p.advance()
+        if !p.at("}") { fail unsupported_at("a `fail` with fields", p.tok(0u64)) }
+        let _ = p.advance()
+    }
+    if p.at("(") { fail unsupported_at("a `fail` with fields", p.tok(0u64)) }
+    Stmt.Fail { line: t.line, col: t.col, error }
+}
+
+// ---- `match`, rewritten as an `if` chain ---------------------------------------
+//
+// `match s { p => a, ... }` becomes `{ let match#N = s; if ... }`: the
+// scrutinee is evaluated once, arms are tried in order, and a guard runs only
+// when its pattern matches, as in Blood. A binder arm `n => ...` binds `n`
+// in its own guard and body only. Blood refuses a `match` that is not
+// exhaustive, and so does BloodProof: the chain must end in `_`, a binder
+// without a guard, or both `true` and `false`.
+
+priv struct MatchArm {
+    line: u64
+    col: u64
+    /// `_`, `bind` or `lit`
+    kind: str
+    pats: Vec<Expr>
+    binder: str
+    guard: Option<Expr>
+    body: Block
+}
+
+priv fn Parser.pattern_lit(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.tok(0u64)
+    if p.at("true") || p.at("false") {
+        let _ = p.advance()
+        return Expr.BoolLit { line: t.line, col: t.col, value: t.text == "true" }
+    }
+    if p.at("-") && p.kind(1u64) == Kind.Int {
+        let _ = p.advance()
+        let lit = p.int_lit()?
+        if lit is .IntLit { value, suffix, .. } { return Expr.IntLit { line: t.line, col: t.col, value: value.neg(), suffix: suffix.clone() } }
+        return lit
+    }
+    if t.kind == Kind.Int { return p.int_lit()? }
+    fail unsupported_at("`match` pattern `${shown(t.text)}` (only integer and bool literals, `_` and a name)", t)
+}
+
+priv fn Parser.match_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.expect("match")?
+    let scrutinee = p.default_expr()?
+    let _ = p.expect("{")?
+    let arms: Vec<MatchArm> = Vec.new()
+    loop {
+        if p.at("}") { break }
+        let at = p.tok(0u64)
+        let kind = "lit"
+        let binder = ""
+        let pats: Vec<Expr> = Vec.new()
+        if p.at("_") {
+            let _ = p.advance()
+            kind = "_"
+        } else if at.kind == Kind.Ident && !p.at("true") && !p.at("false") {
+            if p.at_k(".", 1u64) || p.at_k("(", 1u64) || p.at_k("{", 1u64) { fail unsupported_at("`match` pattern `${at.text}...` (only integer and bool literals, `_` and a name)", at) }
+            binder = p.advance().text
+            kind = "bind"
+        } else {
+            loop {
+                pats.push(p.pattern_lit()?)
+                if !p.at("|") { break }
+                let _ = p.advance()
+            }
+        }
+        let guard: Option<Expr> = .None
+        if p.at("if") {
+            let _ = p.advance()
+            guard = .Some(p.default_expr()?)
+        }
+        let _ = p.expect("=>")?
+        let body = p.arm_body()?
+        arms.push(MatchArm { line: at.line, col: at.col, kind, pats, binder, guard, body })
+        if p.at(",") { let _ = p.advance() }
+    }
+    let _ = p.expect("}")?
+    let m = "match#${p.fresh}"
+    p.fresh = p.fresh + 1
+    let chain = match_chain(arms, 0u64, m, false, false, t)?
+    let bind = Stmt.Let { line: t.line, col: t.col, name: m, ty: "", value: scrutinee }
+    Expr.Block { line: t.line, col: t.col, block: Block { line: t.line, col: t.col, stmts: [bind], tail: .Some(chain) } }
+}
+
+priv fn as_block(move e: Expr) -> Block { Block { line: e.line(), col: e.col(), stmts: Vec.new(), tail: .Some(e) } }
+
+/// `{ let n = match#N; tail }`: a binder's guard or body.
+priv fn bound(a: MatchArm, m: str, move tail: Expr) -> Expr {
+    let scrutinee = Expr.Name { line: a.line, col: a.col, path: [m.clone()] }
+    let bind = Stmt.Let { line: a.line, col: a.col, name: a.binder.clone(), ty: "", value: scrutinee }
+    Expr.Block { line: a.line, col: a.col, block: Block { line: a.line, col: a.col, stmts: [bind], tail: .Some(tail) } }
+}
+
+priv fn match_chain(arms: [MatchArm], k: u64, m: str, has_true: bool, has_false: bool, t: Token) -> Expr fails { Unsupported } {
+    if k >= arms.len() { fail unsupported_at("a `match` without a `_` arm or a plain name (Blood refuses it too)", t) }
+    let a = arms[k].clone()
+    let body = Expr.Block { line: a.line, col: a.col, block: a.body.clone() }
+    if a.kind == "_" {
+        let .Some(g) = a.guard else { return body }
+        return Expr.If { line: a.line, col: a.col, cond: g.clone(), then: a.body.clone(), else_: .Some(as_block(match_chain(arms, k + 1, m, has_true, has_false, t)?)) }
+    }
+    if a.kind == "bind" {
+        let .Some(g) = a.guard else { return bound(a, m, body) }
+        let cond = bound(a, m, g.clone())
+        let then = as_block(bound(a, m, body))
+        return Expr.If { line: a.line, col: a.col, cond, then, else_: .Some(as_block(match_chain(arms, k + 1, m, has_true, has_false, t)?)) }
+    }
+    let cond: Option<Expr> = .None
+    let now_true = has_true
+    let now_false = has_false
+    for lit in a.pats {
+        let scrutinee = Expr.Name { line: a.line, col: a.col, path: [m.clone()] }
+        let eq = Expr.Binary { line: lit.line(), col: lit.col(), op: "==", left: scrutinee, right: lit.clone() }
+        if lit is .BoolLit { value, .. } {
+            if value { now_true = true } else { now_false = true }
+        }
+        cond = .Some(if cond is .Some(c) { Expr.Binary { line: a.line, col: a.col, op: "||", left: c, right: eq } } else { eq })
+    }
+    let .Some(c) = cond else { fail unsupported_at("an empty `match` arm", t) }
+    if a.guard is .Some(g) {
+        let both = Expr.Binary { line: a.line, col: a.col, op: "&&", left: c.clone(), right: g.clone() }
+        return Expr.If { line: a.line, col: a.col, cond: both, then: a.body.clone(), else_: .Some(as_block(match_chain(arms, k + 1, m, has_true, has_false, t)?)) }
+    }
+    // `true` and `false` together cover a bool: this arm is the last one that can run.
+    if now_true && now_false { return body }
+    Expr.If { line: a.line, col: a.col, cond: c, then: a.body.clone(), else_: .Some(as_block(match_chain(arms, k + 1, m, now_true, now_false, t)?)) }
+}
 
 // A `-` that starts a line begins a new statement, not a subtraction.
 priv fn Parser.continues(p: Parser, op: str) -> bool { p.at(op) && !(op == "-" && p.nl(0u64)) }
@@ -545,7 +833,6 @@ priv fn Parser.mul_expr(mut p: Parser) -> Expr fails { Unsupported } {
     for op in ["&", "|", "^", "<<", ">>"] {
         if p.at(op) { fail unsupported_at("bitwise operator `$op`", p.tok(0u64)) }
     }
-    if p.at("??") { fail unsupported_at("`??`", p.tok(0u64)) }
     left
 }
 
@@ -582,7 +869,8 @@ priv fn Parser.postfix(mut p: Parser, move e: Expr) -> Expr fails { Unsupported 
             let args = p.args()?
             out = Expr.Method { line: name_tok.line, col: name_tok.col, receiver: out, name: name_tok.text.clone(), args }
         } else if p.at("?") {
-            fail unsupported_at("failure propagation `?`", p.tok(0u64))
+            let t = p.advance()
+            out = Expr.Try { line: t.line, col: t.col, inner: out }
         } else if p.at("[") {
             fail unsupported_at("indexing", p.tok(0u64))
         } else {
@@ -644,6 +932,7 @@ priv fn Parser.primary(mut p: Parser) -> Expr fails { Unsupported } {
         return e
     }
     if p.at("if") { return p.if_expr()? }
+    if p.at("match") { return p.match_expr()? }
     if t.kind == Kind.Ident && !unsupported_keyword(t.text).is_empty() { fail unsupported_at(unsupported_keyword(t.text), t) }
     if t.kind == Kind.Ident {
         let parts: Vec<str> = [p.advance().text]

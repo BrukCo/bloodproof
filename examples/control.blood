@@ -1,0 +1,87 @@
+// Control flow beyond `if`: `match`, loops and declared failures.
+//
+// `bloodproof prove examples/control.blood` proves every definition here.
+// The conventions it relies on:
+//
+// * a `match` is exhaustive, as Blood requires, and each arm is checked
+//   knowing that the arms before it did not match;
+// * the `assert`s that open a loop body are its invariant: BloodProof proves
+//   them on entry and after every pass, and after the loop it knows only them,
+//   the loop's bounds and the facts from before the loop;
+// * a `while` loop names what falls on each pass, on the line before it:
+//   `// proof: decreases <expr>`;
+// * a function that can fail says `fails { ... }`. Its `ensures` speaks for
+//   the values it returns, not for its failures, and every call to it is
+//   handled with `?`, `??` or `catch`.
+namespace control
+
+pub enum Reject { Empty, TooBig }
+
+pub struct Odd {}
+
+fn grade(score: u8) -> u8 ensures { r => r <= 4 } {
+    match score {
+        100 => 4u8,
+        s if s >= 90 => 3u8,
+        s if s >= 75 => 2u8,
+        s if s >= 50 => 1u8,
+        _ => 0u8,
+    }
+}
+
+// `10 - s` cannot underflow: the arm before it took every `s > 10`.
+fn distance_to_ten(s: u8) -> u8 ensures { r => r <= 245 } {
+    match s {
+        n if n > 10 => n - 10,
+        n => 10u8 - n,
+    }
+}
+
+// 1 + 2 + ... + n, with the invariant that gives its closed form.
+fn triangle(n: u64) -> u64 requires n <= 1000 ensures { r => r * 2 == n * n + n } {
+    let total = 0u64
+    for i in 1..=n {
+        assert total * 2 + i == i * i
+        total += i
+    }
+    total
+}
+
+// Euclid's algorithm: `y` falls on every pass, and `x % y` never divides by zero.
+fn gcd(a: u64, b: u64) -> u64 requires a > 0 || b > 0 ensures { r => r > 0 } {
+    let x = a
+    let y = b
+    // proof: decreases y
+    while y > 0 {
+        assert x > 0 || y > 0
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+fn parse_level(x: u64) -> u8 fails { Reject } ensures { r => r >= 1 && r <= 9 } {
+    if x == 0 { fail .Empty }
+    if x > 9 { fail Reject.TooBig }
+    x.to_u8()
+}
+
+fn halve_even(x: u64) -> u64 fails { Odd } ensures { r => r * 2 == x } {
+    if x % 2 == 1 { fail Odd {} }
+    x / 2
+}
+
+// `??`: a failure becomes the fallback.
+fn level_or_one(x: u64) -> u8 ensures { r => r >= 1 && r <= 9 } { parse_level(x) ?? 1u8 }
+
+// `?`: a failure goes on to the caller, which declares it too.
+fn next_level(x: u64) -> u8 fails { Reject } ensures { r => r >= 2 && r <= 10 } { parse_level(x)? + 1u8 }
+
+// `catch`: every error `parse_level` declares has an arm.
+fn level_code(x: u64) -> u8 ensures { r => r <= 9 } {
+    parse_level(x) catch {
+        Reject.Empty => 0u8,
+        Reject.TooBig => 9u8,
+    }
+}

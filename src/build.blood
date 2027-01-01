@@ -19,7 +19,7 @@ namespace bloodproof
 
 pub fn blood_program() -> str needs { std.sys.Env } { env_or("BLOODPROOF_BLOOD", "blood") }
 
-priv fn blood_hint() -> str { "install Blood 0.0.30 (scripts/install-blood.sh) or set BLOODPROOF_BLOOD to its path" }
+pub fn blood_hint() -> str { "install Blood 0.0.30 (scripts/install-blood.sh) or set BLOODPROOF_BLOOD to its path" }
 
 pub fn backend_program() -> str needs { std.sys.Env } { env_or("BLOOD_CC", "clang") }
 

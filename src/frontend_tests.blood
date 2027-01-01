@@ -1,0 +1,99 @@
+// The front-end layer: the Blood compiler must read the files as BloodProof does.
+namespace bloodproof
+
+priv fn front_program() -> str {
+    "namespace t\nfn f(x: u64) -> u64 requires x > 0 { x }\nfn g() -> u64 { 1u64 }\nfn idle(s: str) -> u64 { 0u64 }\n"
+}
+
+priv fn sig(name: str, text: str) -> CompilerSig { CompilerSig { name: name.clone(), kind: "fn", sig: text.clone() } }
+
+test "claimed signatures must be the compiler's, token for token" {
+    provide { std.sys.Host } {
+        let pr = prove_text(front_program())
+        let agree = compare_front(pr.p, pr.results, [sig("t.f", "fn t.f(x: u64) -> u64 requires x > 0"), sig("t.g", "fn t.g() -> u64"), sig("t.idle", "priv fn t.idle(s: str) -> u64")])
+        // `idle` is unclaimed, so only `f` and `g` are compared.
+        std.test.assert_eq("compared", "${agree.0}", "2")
+        std.test.assert_eq("agree", std.text.join(agree.1, "; "), "")
+        // Layout and trailing commas are not differences; a changed contract is.
+        let layout = compare_front(pr.p, pr.results, [sig("t.f", "fn t.f( x: u64 ) -> u64 requires x > 0"), sig("t.g", "fn t.g() -> u64"), sig("t.idle", "")])
+        std.test.assert_eq("layout", std.text.join(layout.1, "; "), "")
+        let changed = compare_front(pr.p, pr.results, [sig("t.f", "fn t.f(x: u64) -> u64 requires x >= 0"), sig("t.g", "fn t.g() -> u64"), sig("t.idle", "")])
+        std.test.assert_eq("changed", "${changed.1.len()}", "1")
+        assert changed.1[0].contains("the signature of `t.f` differs")
+        assert changed.1[0].contains(">=")
+    }
+}
+
+test "both must see the same functions" {
+    provide { std.sys.Host } {
+        let pr = prove_text(front_program())
+        let r = compare_front(pr.p, pr.results, [sig("t.f", "fn t.f(x: u64) -> u64 requires x > 0"), sig("t.idle", ""), sig("t.hidden", "fn t.hidden() -> u64")])
+        let all = std.text.join(r.1, "; ")
+        assert all.contains("BloodProof reads `t.g`")
+        assert all.contains("the compiler lists `t.hidden`, which BloodProof did not read")
+        let none = compare_front(pr.p, pr.results, [sig("t.f", ""), sig("t.g", "fn t.g() -> u64"), sig("t.idle", "")])
+        assert std.text.join(none.1, "; ").contains("the compiler gave no signature for `t.f`")
+    }
+}
+
+test "the compiler's answers are read from its JSON" {
+    let check = parse_check("{\"ok\":false,\"diagnostics\":[\"[check] rejected unbound_name: x\\n  --> a.blood:1:1\"]}")
+    assert !check.0
+    std.test.assert_eq("first diagnostic", check.1, "[check] rejected unbound_name: x")
+    assert parse_check("{\"ok\":true,\"diagnostics\":[]}").0
+    assert !parse_check("not json").0
+    let defs = try {
+        parse_compiler_defs("[{\"name\":\"t.f\",\"kind\":\"fn\",\"file\":\"a\"},{\"name\":\"t.p\",\"kind\":\"fn\",\"file\":\"a\"}]", "{\"sigs\":[{\"name\":\"t.f\",\"kind\":\"fn\",\"sig\":\"fn t.f()\"}]}")?
+    } catch { ToolError { .. } => Vec.new() }
+    std.test.assert_eq("defs", "${defs.len()}", "2")
+    std.test.assert_eq("pub sig", defs[0].sig, "fn t.f()")
+    // `map --sig` lists `pub` items only; the others are fetched with `show --sig`.
+    std.test.assert_eq("priv sig", defs[1].sig, "")
+}
+
+test "files are checked in their own package, or in a staged copy" {
+    provide { std.sys.Host } {
+        let own = enclosing_package(["src/vcgen.blood", "src/cli.blood"])
+        assert own is .Some(_)
+        if own is .Some(pkg) {
+            std.test.assert_eq("package", pkg.0, "")
+            std.test.assert_eq("src", pkg.1, "src")
+        }
+        // `examples/` is not in this package's `src`.
+        assert enclosing_package(["examples/traps.blood"]).is_none()
+        assert enclosing_package(["src/vcgen.blood", "examples/traps.blood"]).is_none()
+    }
+}
+
+test "prove asks the compiler, and refuses what Blood refuses" {
+    provide { std.sys.Host } {
+        let ok = cli(["prove", "examples/control.blood", "--no-replay"])
+        std.test.assert_eq("control exit", "${ok.code}", "0")
+        assert ok.out.contains("Compiler: agreed.")
+        let j = parse_json(cli(["prove", "examples/control.blood", "--json", "--no-replay"]).out)?
+        std.test.assert_eq("json claim", (j.get("front_end") ?? jobj()).field_str("claim"), "agreed")
+
+        // BloodProof proves this, but Blood refuses it: a struct is raised as `fail Bad {}`.
+        let t = std.test.TempDir.with_prefix("bp-front")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = std.path.join(dir, "bare.blood")
+        let _ = std.sys.write_text(src, "namespace bare\n\npub struct Bad {}\n\nfn checked(x: u64) -> u64 fails { Bad } ensures { r => r > 0 } {\n    if x == 0 { fail Bad }\n    x\n}\n") catch { _ => () }
+        let refused = cli(["prove", src.clone(), "--no-replay"])
+        std.test.assert_eq("refused exit", "${refused.code}", "1")
+        assert refused.out.contains("1 proved")
+        assert refused.out.contains("Compiler: rejected.")
+        assert refused.out.contains("fail bare.Bad {}")
+
+        // Without the compiler the run is allowed, and says so.
+        let skipped = cli(["prove", src.clone(), "--no-replay", "--no-compiler"])
+        std.test.assert_eq("skipped exit", "${skipped.code}", "0")
+        assert skipped.out.contains("Compiler: not checked (--no-compiler).")
+        let patch = std.sys.EnvPatch.new().set("BLOODPROOF_BLOOD", std.path.join(dir, "no-such-blood"))?
+        provide { std.sys.Env.Overlay(patch) } {
+            let missing = cli(["prove", "examples/control.blood", "--no-replay"])
+            std.test.assert_eq("missing exit", "${missing.code}", "0")
+            assert missing.out.contains("Compiler: not checked")
+        }
+    }
+}
