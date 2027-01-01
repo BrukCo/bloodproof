@@ -1,0 +1,340 @@
+// The build layer: what built the artifact, from which sources.
+//
+// A source proof says nothing about compiled code. This layer records what
+// does: the Blood toolchain and its C backend (the toolchain identity), the
+// flags that change code generation, the sources the build compiles, and the
+// artifact's exact bytes. It claims nothing about the artifact's behaviour:
+// a build record is recorded, not proved.
+//
+// Blood 0.0.30 lowers through Clang: `BLOOD_CC` names the compiler, else
+// `clang` on PATH (Apple clang on macOS). `BLOOD_CPU` picks the target CPU.
+// Both change the machine code, so both are part of the toolchain identity,
+// which the differential layer uses too.
+//
+// The source set closes the gap between "these files were proved" and "this
+// artifact was built": for a `blood build` of a package, every `.blood` file
+// under the package's `src` must have the exact bytes of a proved source, or
+// the gate refuses to build.
+namespace bloodproof
+
+pub fn blood_program() -> str needs { std.sys.Env } { env_or("BLOODPROOF_BLOOD", "blood") }
+
+priv fn blood_hint() -> str { "install Blood 0.0.30 (scripts/install-blood.sh) or set BLOODPROOF_BLOOD to its path" }
+
+pub fn backend_program() -> str needs { std.sys.Env } { env_or("BLOOD_CC", "clang") }
+
+priv fn first_out_line(r: ToolRun) -> str {
+    let text = if r.stdout.trim().is_empty() { r.stderr } else { r.stdout }
+    let lines = text.trim().lines()
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// `blood --version`, e.g. `blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`.
+pub fn blood_version() -> str needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    let r = run_tool(blood_program(), ["--version"], blood_hint())?
+    if r.code != 0 { fail ToolError { message: "`${blood_program()} --version` failed" } }
+    first_out_line(r)
+}
+
+// ---- toolchain identity ------------------------------------------------------------
+
+pub struct Backend {
+    program: str
+    version: str
+    host_target: str
+}
+
+pub struct EnvVar {
+    name: str
+    value: str
+}
+
+/// Everything about the toolchain that changes the machine code for given flags.
+pub struct Toolchain {
+    blood: str
+    backend: Backend
+    env: Vec<EnvVar>
+}
+
+/// Environment variables that change what Blood builds, when set.
+pub fn build_env_names() -> Vec<str> { ["BLOOD_CC", "BLOOD_CPU", "BLOOD_DEV_BACKEND", "BLOOD_DEV_CC"] }
+
+/// The C compiler Blood lowers through, and the target it builds for by default.
+pub fn backend_identity() -> Backend needs { std.sys.Process, std.sys.Env } {
+    let program = backend_program()
+    let hint = "set BLOOD_CC to the Clang that Blood uses"
+    let version = try { first_out_line(run_tool(program, ["--version"], hint)?) } catch { ToolError { .. } => "unavailable" }
+    let target = try { first_out_line(run_tool(program, ["-dumpmachine"], hint)?) } catch { ToolError { .. } => "unknown" }
+    Backend { program, version, host_target: target }
+}
+
+/// The toolchain in this environment. Blood itself is optional: a build that is
+/// not a `blood build` records `unavailable` when it is missing.
+pub fn current_toolchain() -> Toolchain needs { std.sys.Process, std.sys.Env } {
+    let blood = try { blood_version()? } catch { ToolError { .. } => "unavailable" }
+    let env: Vec<EnvVar> = Vec.new()
+    for name in build_env_names() {
+        if std.sys.Env.var_non_empty(name) is .Some(v) { env.push(EnvVar { name: name.clone(), value: v.clone() }) }
+    }
+    Toolchain { blood, backend: backend_identity(), env }
+}
+
+pub fn Toolchain.json(t: Toolchain) -> Json {
+    let j = jobj()
+    j.set("blood", jstr(t.blood))
+    let be = jobj()
+    be.set("cc", jstr(t.backend.program))
+    be.set("version", jstr(t.backend.version))
+    be.set("host_target", jstr(t.backend.host_target))
+    j.set("backend", be)
+    let env = jobj()
+    for e in t.env { env.set(e.name, jstr(e.value)) }
+    j.set("env", env)
+    j
+}
+
+pub fn toolchain_from(j: Json) -> Toolchain {
+    let be = j.get("backend") ?? jobj()
+    let env: Vec<EnvVar> = Vec.new()
+    let ej = j.get("env") ?? jobj()
+    for k in ej.keys() { env.push(EnvVar { name: k.clone(), value: ej.field_str(k) }) }
+    Toolchain { blood: j.field_str("blood"), backend: Backend { program: be.field_str("cc"), version: be.field_str("version"), host_target: be.field_str("host_target") }, env }
+}
+
+priv fn env_value(t: Toolchain, name: str) -> str {
+    for e in t.env { if e.name == name { return e.value.clone() } }
+    ""
+}
+
+/// "" when two toolchains generate the same code for the same flags, else the first difference.
+pub fn Toolchain.difference(a: Toolchain, b: Toolchain) -> str {
+    if a.blood != b.blood { return "Blood `${a.blood}` is not `${b.blood}`" }
+    if a.backend.version != b.backend.version { return "backend `${a.backend.version}` is not `${b.backend.version}`" }
+    if a.backend.host_target != b.backend.host_target { return "host target ${a.backend.host_target} is not ${b.backend.host_target}" }
+    for name in build_env_names() {
+        let x = env_value(a, name)
+        let y = env_value(b, name)
+        if x != y { return "$name is `$x`, not `$y`" }
+    }
+    ""
+}
+
+// ---- build commands ------------------------------------------------------------------
+
+pub struct BuildSpec {
+    /// Is this a `blood build` command at all?
+    is_blood: bool
+    /// dev | release | default (no flag)
+    profile: str
+    opt: str
+    lto: str
+    target: str
+    output: str
+    /// The flags to pass to another `blood build` for the same code generation.
+    codegen_flags: Vec<str>
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// Read the code generation settings from a build command such as
+/// `blood build app.main --release -o bin/app`.
+pub fn parse_build_command(cmd: [str]) -> BuildSpec needs { std.sys.Env } {
+    let spec = BuildSpec { is_blood: false, profile: "", opt: "", lto: "", target: "", output: "", codegen_flags: Vec.new() }
+    if cmd.len() < 2 || cmd[1] != "build" { return spec }
+    let prog = basename(cmd[0])
+    if prog != "blood" && cmd[0] != blood_program() { return spec }
+    spec.is_blood = true
+    spec.profile = "default"
+    let i = 2u64
+    loop {
+        if i >= cmd.len() { break }
+        let a = cmd[i].clone()
+        let has_next = i + 1 < cmd.len()
+        let (key, value, used) = if a.starts_with("--") && a.contains("=") {
+            let eq = a.find("=") catch { _ => a.len() }
+            (a[0..eq].clone(), a[eq + 1..a.len()].clone(), 1u64)
+        } else if (a == "-o" || a == "--opt" || a == "--lto" || a == "--target" || a == "--pgo") && has_next {
+            (a.clone(), cmd[i + 1].clone(), 2u64)
+        } else {
+            (a.clone(), "", 1u64)
+        }
+        if key == "--dev" {
+            spec.profile = "dev"
+            spec.codegen_flags.push("--dev")
+        } else if key == "--release" {
+            spec.profile = "release"
+            spec.codegen_flags.push("--release")
+        } else if key == "-o" {
+            spec.output = value
+        } else if key == "--opt" || key == "--lto" || key == "--target" || key == "--pgo" {
+            if key == "--opt" { spec.opt = value.clone() }
+            if key == "--lto" { spec.lto = value.clone() }
+            if key == "--target" { spec.target = value.clone() }
+            // A PGO profile belongs to one program; it is not part of how a toolchain generates code.
+            if key != "--pgo" { spec.codegen_flags.push("$key=$value") }
+        } else if key == "--asan" || key == "--tsan" || key == "--ubsan" {
+            spec.codegen_flags.push(key)
+        }
+        i = i + used
+    }
+    if a_output_eq(cmd) is .Some(o) { spec.output = o }
+    spec
+}
+
+// `-o=PATH`, which the loop above reads as a key with a value.
+priv fn a_output_eq(cmd: [str]) -> Option<str> {
+    for a in cmd { if a.starts_with("-o=") { return .Some(a[3..a.len()].clone()) } }
+    .None
+}
+
+/// Do two flag lists ask for the same code generation (order aside)?
+pub fn same_flags(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let bs = b.to_vec()
+    for x in a { if !bs.contains(x) { return false } }
+    true
+}
+
+// ---- the source set -----------------------------------------------------------------
+
+pub struct SourceFile {
+    path: str
+    digest: str
+    checked: bool
+}
+
+/// The `.blood` files a build compiles, when BloodProof can tell.
+pub struct SourceSet {
+    determined: bool
+    /// Why the set could not be determined.
+    reason: str
+    files: Vec<SourceFile>
+}
+
+pub fn SourceSet.unchecked(s: SourceSet) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for f in s.files { if !f.checked { out.push(f.path.clone()) } }
+    out
+}
+
+pub fn SourceSet.claim(s: SourceSet) -> str {
+    if !s.determined { return "not determined: ${s.reason}" }
+    let n = s.unchecked().len()
+    if n == 0 { "every compiled source was checked" } else { "$n compiled source(s) not checked" }
+}
+
+pub fn SourceSet.json(s: SourceSet) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(s.claim()))
+    if !s.determined { return j }
+    let items: Vec<Json> = Vec.new()
+    for f in s.files {
+        let e = jobj()
+        e.set("path", jstr(f.path))
+        e.set("digest", jstr(f.digest))
+        e.set("checked", jbool(f.checked))
+        items.push(e)
+    }
+    j.set("files", Json.Arr { items })
+    j
+}
+
+priv fn undetermined(reason: str) -> SourceSet { SourceSet { determined: false, reason: reason.clone(), files: Vec.new() } }
+
+/// The `src` directory named in a package manifest (`src: "..."`), default `src`.
+pub fn package_src_dir(manifest: str) -> str {
+    for line in manifest.lines() {
+        let l = line.trim()
+        if !l.starts_with("src:") { continue }
+        let rest = l[4..l.len()].trim()
+        if rest.starts_with("\"") {
+            let inner = rest[1..rest.len()].clone()
+            let end = inner.find("\"") catch { _ => inner.len() }
+            return inner[0..end].clone()
+        }
+    }
+    "src"
+}
+
+priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { ToolError } {
+    let entries = std.sys.Fs.list(dir) catch { _ => fail ToolError { message: "cannot list $dir" } }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => collect_blood_files(path, mut out)?,
+            .File => { if e.name.ends_with(".blood") { out.push(path) } },
+            _ => (),
+        }
+    }
+}
+
+priv fn in_dir(dir: str, path: str) -> str { if dir.is_empty() { path.clone() } else { std.path.join(dir, path) } }
+
+/// The sources a `blood build` run in `dir` compiles, each marked checked when
+/// a proved source has exactly its bytes. Matching by bytes, not by path, means
+/// it does not matter where the check and the build ran from.
+pub fn build_sources(dir: str, spec: BuildSpec, alg: str, proof: ProofRecord) -> SourceSet needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    if !spec.is_blood { return undetermined("not a `blood build` command") }
+    let manifest_path = in_dir(dir, "package.blood")
+    if !(std.sys.Fs.exists(manifest_path) catch { _ => false }) {
+        if std.sys.Fs.exists(in_dir(dir, "workspace.blood")) catch { _ => false } { return undetermined("a workspace build") }
+        return undetermined("no package.blood in the build directory")
+    }
+    let manifest = std.sys.Fs.read_text(manifest_path) catch { _ => fail ToolError { message: "cannot read $manifest_path" } }
+    let src = in_dir(dir, package_src_dir(manifest))
+    let paths: Vec<str> = Vec.new()
+    collect_blood_files(src, mut paths)?
+    paths.sort()
+    let files: Vec<SourceFile> = Vec.new()
+    for f in digest_files(alg, paths)? { files.push(SourceFile { path: f.path.clone(), digest: f.digest.clone(), checked: proof.covers(f.digest) }) }
+    SourceSet { determined: true, reason: "", files }
+}
+
+// ---- the build record ----------------------------------------------------------------
+
+pub struct BuildRecord {
+    dir: str
+    command: Vec<str>
+    exit: u8
+    spec: BuildSpec
+    toolchain: Toolchain
+    sources: SourceSet
+    artifact: FileDigest
+}
+
+pub fn build_scope() -> str {
+    "What was built: the command, the toolchain and flags, the sources it compiles and the artifact's bytes. Recorded, not proved: nothing here checks the artifact's behaviour."
+}
+
+pub fn BuildRecord.ok(b: BuildRecord) -> bool { b.exit == 0 && b.sources.unchecked().is_empty() && !b.artifact.digest.is_empty() }
+
+pub fn BuildRecord.claim(b: BuildRecord) -> str { "recorded, not proved" }
+
+/// The profile label used to match a differential record, e.g. `release` or `default+opt=1`.
+pub fn BuildSpec.label(s: BuildSpec) -> str { if s.opt.is_empty() { s.profile.clone() } else { "${s.profile}+opt=${s.opt}" } }
+
+pub fn BuildRecord.json(b: BuildRecord) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(b.claim()))
+    j.set("scope", jstr(build_scope()))
+    j.set("command", jstrs(b.command))
+    j.set("dir", jstr(if b.dir.is_empty() { "." } else { b.dir }))
+    j.set("exit", jnum(b.exit.to_u64()))
+    if b.spec.is_blood {
+        j.set("profile", jstr(b.spec.profile))
+        j.set("opt", if b.spec.opt.is_empty() { Json.Null } else { jstr(b.spec.opt) })
+        j.set("lto", if b.spec.lto.is_empty() { Json.Null } else { jstr(b.spec.lto) })
+        j.set("target", jstr(if b.spec.target.is_empty() { b.toolchain.backend.host_target } else { b.spec.target }))
+        j.set("codegen_flags", jstrs(b.spec.codegen_flags))
+    } else {
+        j.set("note", jstr("not a `blood build` command: the toolchain below may not be what built the artifact"))
+    }
+    j.set("toolchain", b.toolchain.json())
+    j.set("sources", b.sources.json())
+    j.set("artifact", b.artifact.json())
+    j
+}

@@ -1,0 +1,66 @@
+// The source-proof layer: what one run proved, about which exact files.
+//
+// The proof itself is vcgen's: every definition, for every input, under the
+// model named by the verifier layer. This record adds the one thing the proof
+// is about but does not itself carry: the exact bytes of the files it read.
+// Certificates fingerprint token streams, so that comments and layout do not
+// force a re-review; a proof record digests bytes, so that it names one input.
+namespace bloodproof
+
+pub struct DefVerdict {
+    qualname: str
+    verdict: str
+}
+
+pub struct ProofRecord {
+    sources: Vec<FileDigest>
+    strict: bool
+    proved: u64
+    trusted: u64
+    refused: u64
+    defs: Vec<DefVerdict>
+}
+
+pub fn proof_scope() -> str {
+    "Every definition in these source files, for every input, under the verifier's model of Blood (`verifier.model`). It says nothing about compiled code."
+}
+
+pub fn proof_record(alg: str, files: [str], p: Program, results: [DefResult], strict: bool) -> ProofRecord needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let r = ProofRecord { sources: digest_files(alg, files)?, strict, proved: 0u64, trusted: 0u64, refused: 0u64, defs: Vec.new() }
+    for res in results {
+        if res.verdict == "proved" {
+            r.proved = r.proved + 1
+        } else if res.verdict == "trusted" {
+            r.trusted = r.trusted + 1
+        } else {
+            r.refused = r.refused + 1
+        }
+        r.defs.push(DefVerdict { qualname: p.defs[res.di].qualname.clone(), verdict: res.verdict.clone() })
+    }
+    r
+}
+
+pub fn ProofRecord.ok(r: ProofRecord) -> bool { r.refused == 0 && (!r.strict || r.trusted == 0) }
+
+pub fn ProofRecord.claim(r: ProofRecord) -> str { if r.ok() { "proved" } else { "refused" } }
+
+/// Was a file with exactly these bytes among the proved sources?
+pub fn ProofRecord.covers(r: ProofRecord, digest: str) -> bool {
+    for s in r.sources { if s.digest == digest { return true } }
+    false
+}
+
+pub fn ProofRecord.json(r: ProofRecord) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(r.claim()))
+    j.set("scope", jstr(proof_scope()))
+    j.set("sources", file_digests_json(r.sources))
+    j.set("strict", jbool(r.strict))
+    j.set("proved", jnum(r.proved))
+    j.set("trusted", jnum(r.trusted))
+    j.set("refused", jnum(r.refused))
+    let defs = jobj()
+    for d in r.defs { defs.set(d.qualname, jstr(d.verdict)) }
+    j.set("defs", defs)
+    j
+}

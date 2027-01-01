@@ -1,0 +1,92 @@
+// The verifier layer: which BloodProof, under which model of Blood.
+//
+// Every verdict BloodProof gives rests on its model of Blood's semantics: the
+// subset the parser accepts, the SMT encoding in vcgen, and the interpreter
+// that replays counterexamples and serves as the oracle for the differential
+// fixture. The model has a revision, `blood-<release>/<n>`: the Blood release
+// it was checked against, and a counter.
+//
+// The revision is pinned to the model's source. `model_pin()` is the digest of
+// the model files, and a test recomputes it: any change to what the model
+// means fails that test until the revision is bumped and the pin updated. So a
+// recorded revision names one model, not whatever the code happened to be.
+//
+// Differential records carry the revision because they test the model; run
+// receipts carry it because their source proof rests on it. Certificates do
+// not: a new model must not undo a reviewer's acceptance of a contract.
+namespace bloodproof
+
+pub fn tool_version() -> str { "0.1.0" }
+
+pub fn model_revision() -> str { "blood-0.0.30/1" }
+
+/// The files that make up the model, relative to the repository root.
+pub fn model_files() -> Vec<str> {
+    ["src/ast.blood", "src/lexer.blood", "src/parser.blood", "src/vcgen.blood", "src/interp.blood"]
+}
+
+/// The digest of `model_preimage` over `model_files()` at `model_revision()`.
+pub fn model_pin() -> str { "sha512:91e5b36b8c3277018e4a7808416531e5c0161fbea719ecaa49da5a9b038f637517bf2477aef8a481c8c80b77d8c5d164cadc9ce1c884fca709f76bbefdd14868" }
+
+/// What the pin covers: each model file's name, then its lines with blank lines
+/// and whole-line comments dropped and surrounding whitespace trimmed, so that
+/// comments and layout do not count as changes to the model.
+pub fn model_preimage(names: [str], texts: [str]) -> str {
+    let out = "bloodproof-model\n"
+    for k in 0..names.len() {
+        out.push("file ${names[k]}\n")
+        for line in texts[k].lines() {
+            let l = line.trim()
+            if l.is_empty() || l.starts_with("//") { continue }
+            out.push(l)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// The program's own executable, from argv[0] (searched on PATH when it has no `/`).
+pub fn own_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.os.argv0_bytes() else { return "" }
+    let name = raw.to_str() catch { _ => return "" }
+    if name.contains("/") { return if std.sys.Fs.exists(name) catch { _ => false } { name } else { "" } }
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if std.sys.Fs.exists(candidate) catch { _ => false } { return candidate }
+    }
+    ""
+}
+
+/// Which verifier produced a piece of evidence.
+pub struct VerifierIdentity {
+    tool: str
+    model: str
+    /// The running executable and its byte digest; empty when argv[0] does not name a file.
+    executable: FileDigest
+    solver: str
+    openssl: str
+}
+
+pub fn verifier_identity(alg: str) -> VerifierIdentity needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let exe_path = own_executable()
+    let exe = if exe_path.is_empty() { FileDigest { path: "", digest: "" } } else { digest_file(alg, exe_path)? }
+    VerifierIdentity {
+        tool: "bloodproof ${tool_version()}",
+        model: model_revision(),
+        executable: exe,
+        solver: solver_version()?,
+        openssl: openssl_version()?,
+    }
+}
+
+pub fn VerifierIdentity.json(v: VerifierIdentity) -> Json {
+    let j = jobj()
+    j.set("tool", jstr(v.tool))
+    j.set("model", jstr(v.model))
+    j.set("executable", if v.executable.path.is_empty() { Json.Null } else { v.executable.json() })
+    j.set("solver", jstr(v.solver))
+    j.set("openssl", jstr(v.openssl))
+    j
+}

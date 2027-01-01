@@ -1,0 +1,119 @@
+// Signed documents: one scheme, one FIPS 204 context string per document kind.
+//
+// BloodProof writes three kinds of signed JSON document, one per evidence
+// layer that leaves the run (see docs/DESIGN.md, "Evidence layers"):
+//
+// * a certificate (`bloodproof-certificate/1`): what a reviewer accepted;
+// * a differential record (`bloodproof-differential/1`): how one toolchain
+//   compiled the differential fixture;
+// * a run receipt (`bloodproof-receipt/1`): what one run checked and built.
+//
+// Each is signed the same way: ML-DSA over the canonical JSON of the document
+// without its `signature` member, under the context string of its kind. A
+// signature over one kind therefore never verifies as another.
+namespace bloodproof
+
+pub fn certificate_context() -> str { "bloodproof-certificate/1" }
+
+pub fn differential_context() -> str { "bloodproof-differential/1" }
+
+pub fn receipt_context() -> str { "bloodproof-receipt/1" }
+
+/// The message a signature covers: the document without `signature`, as canonical JSON.
+pub fn signed_message(doc: Json) -> str { doc.without("signature").canonical() }
+
+pub fn short_id(kid: str) -> str { if kid.len() > 23 { "${kid[0..23]}..." } else { kid.clone() } }
+
+/// The same document with a `signature` over it under `context`.
+pub fn sign_doc(mut scratch: Scratch, doc: Json, key_path: str, context: str) -> Json needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let key = public_of_private(mut scratch, key_path)?
+    let body = doc.without("signature")
+    let value = sign_bytes(mut scratch, key_path, body.canonical(), context)?
+    let sig = jobj()
+    sig.set("alg", jstr(key.alg))
+    sig.set("context", jstr(context))
+    sig.set("key_id", jstr(key.key_id))
+    sig.set("value", jstr(std.enc.base64_str(value, std.enc.Base64.Standard)))
+    body.set("signature", sig)
+    body
+}
+
+/// Sign a document and open and close the scratch directory around it.
+pub fn sign_doc_once(doc: Json, key_path: str, context: str) -> Json needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let scratch = Scratch.open()?
+    let signed = try { sign_doc(mut scratch, doc, key_path, context)? } catch {
+        ToolError { message } => {
+            scratch.close()
+            fail ToolError { message: message.clone() }
+        }
+    }
+    scratch.close()
+    signed
+}
+
+pub struct SignatureError {
+    message: str
+}
+
+/// Check a signed document against trusted public keys and the expected context; the key id that verified it.
+pub fn verify_doc(mut scratch: Scratch, doc: Json, trust: [str], context: str, what: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SignatureError } {
+    let .Some(sig) = doc.get("signature") else { fail SignatureError { message: "the $what is not signed" } }
+    let alg = sig.field_str("alg")
+    if !sig_algorithms().contains(alg) { fail SignatureError { message: "unsupported signature algorithm `$alg`" } }
+    if sig.field_str("context") != context { fail SignatureError { message: "unexpected signature context `${sig.field_str("context")}`, expected `$context`" } }
+    let kid = sig.field_str("key_id")
+    let keys: Vec<PublicKey> = Vec.new()
+    for path in trust {
+        let k = try { load_public(mut scratch, path)? } catch { ToolError { message } => fail SignatureError { message: message.clone() } }
+        keys.push(k)
+    }
+    let .Some(key) = first_with_id(keys, kid) else {
+        fail SignatureError { message: "signed by ${short_id(kid)}, which is not a trusted key" }
+    }
+    if key.alg != alg { fail SignatureError { message: "the trusted key is ${key.alg}, the signature claims $alg" } }
+    let value = std.enc.base64_decode_vec(std.bytes.of_str(sig.field_str("value")), std.enc.Base64.Standard) catch {
+        _ => fail SignatureError { message: "the signature is not valid base64" }
+    }
+    let ok = try { verify_bytes(mut scratch, key.path, signed_message(doc), value, context)? } catch {
+        ToolError { message } => fail SignatureError { message: message.clone() }
+    }
+    if !ok { fail SignatureError { message: "the signature does not match the $what: it was changed after signing" } }
+    key.key_id.clone()
+}
+
+priv fn first_with_id(keys: [PublicKey], kid: str) -> Option<PublicKey> {
+    for k in keys { if k.key_id == kid { return .Some(k.clone()) } }
+    .None
+}
+
+/// What a signature check found, in the words evidence records use.
+pub struct SigStatus {
+    ok: bool
+    /// verified | present, not verified | unsigned | rejected
+    state: str
+    key_id: str
+    message: str
+}
+
+/// Verify a document's signature when trusted keys are given. Without keys a
+/// signature is reported as present but not verified, never as valid.
+pub fn signature_status(doc: Json, trust: [str], context: str, what: str) -> SigStatus needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if trust.is_empty() {
+        if doc.has("signature") {
+            return SigStatus { ok: true, state: "present, not verified", key_id: "", message: "signature present, not verified (pass --trust <key.pub> to require it)" }
+        }
+        return SigStatus { ok: true, state: "unsigned", key_id: "", message: "unsigned" }
+    }
+    let scratch = Scratch.open() catch {
+        ToolError { message } => { return SigStatus { ok: false, state: "rejected", key_id: "", message: "signature not checked: $message" } }
+    }
+    let result = try {
+        let kid = verify_doc(mut scratch, doc, trust, context, what)?
+        let alg = (doc.get("signature") ?? jobj()).field_str("alg")
+        SigStatus { ok: true, state: "verified", key_id: kid.clone(), message: "signature valid: $alg by trusted key ${short_id(kid)}" }
+    } catch {
+        SignatureError { message } => SigStatus { ok: false, state: "rejected", key_id: "", message: "signature rejected: $message" },
+    }
+    scratch.close()
+    result
+}

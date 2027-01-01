@@ -1,0 +1,279 @@
+// Run receipts: each layer's record, the claims they allow, and downstream checks.
+namespace bloodproof
+
+fn receipt_of(path: str) -> Json needs { std.sys.Fs, std.test.Asserts } {
+    parse_json(read(path)) catch { _ => {
+        std.test.fail_msg("$path is not JSON")
+        jobj()
+    } }
+}
+
+fn part(j: Json, a: str, b: str) -> Json { (j.get(a) ?? jobj()).get(b) ?? Json.Null }
+
+fn first_source_digest(r: Json) -> str {
+    if part(r, "source_proof", "sources") is .Arr { items } { if !items.is_empty() { return items[0].field_str("digest") } }
+    ""
+}
+
+fn claim(r: Json, name: str) -> str { (r.get("claims") ?? jobj()).field_str(name) }
+
+test "check writes a receipt of the verifier, source-proof and review records" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-receipt")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        let rec = std.path.join(dir, "run.receipt.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let r = cli(["check", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone()])
+        assert r.code == 0
+        assert r.out.contains("Receipt written")
+        let j = receipt_of(rec)
+        std.test.assert_eq("format", j.field_str("format"), "bloodproof-receipt/1")
+        std.test.assert_eq("proof", claim(j, "source_proof"), "proved")
+        std.test.assert_eq("review", claim(j, "certificate"), "matched")
+        std.test.assert_eq("cert signature", claim(j, "certificate_signature"), "unsigned")
+        std.test.assert_eq("build", claim(j, "build"), "none")
+        std.test.assert_eq("compiled", claim(j, "compiled_behavior"), "not checked")
+        // Each claim is its record's own.
+        for name in ["source_proof", "review"] {
+            let sec = j.get(name) ?? jobj()
+            assert sec.has("claim")
+            assert sec.has("scope")
+        }
+        std.test.assert_eq("proof claim", (j.get("source_proof") ?? jobj()).field_str("claim"), claim(j, "source_proof"))
+        assert first_source_digest(j).starts_with("sha512:")
+        assert first_source_digest(j).len() == 7 + 128
+        assert part(j, "review", "certificate").field_str("digest").starts_with("sha512:")
+        std.test.assert_eq("model", (j.get("verifier") ?? jobj()).field_str("model"), model_revision())
+        std.test.assert_eq("fee", part(j, "review", "defs").field_str("ledger.fee"), "contract-match")
+        std.test.assert_eq("main", part(j, "review", "defs").field_str("ledger.main"), "trusted-source-match")
+        std.test.assert_eq("verdict", part(j, "source_proof", "defs").field_str("ledger.fee"), "proved")
+        assert (j.get("build") ?? jobj()) is .Null
+        assert (j.get("compiled_behavior") ?? jobj()) is .Null
+        assert cli(["verify-receipt", "--receipt", rec.clone(), src.clone(), "--cert", cert.clone()]).code == 0
+    }
+}
+
+test "a proved refactor keeps the review record's certificate but not the source proof's bytes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-refactor")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        let before = std.path.join(dir, "before.json")
+        let after = std.path.join(dir, "after.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--receipt", before.clone()]).code == 0
+        replace_in(src, "(amount * 25 + 9999) / 10000", "(amount * 25 + 10000 - 1) / 10000")
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--receipt", after.clone()]).code == 0
+        let a = receipt_of(before)
+        let b = receipt_of(after)
+        std.test.assert_eq("certificate digest", part(a, "review", "certificate").field_str("digest"), part(b, "review", "certificate").field_str("digest"))
+        std.test.assert_eq("fee", part(b, "review", "defs").field_str("ledger.fee"), "body-changed")
+        assert first_source_digest(a) != first_source_digest(b)
+        let old = cli(["verify-receipt", "--receipt", before.clone(), src.clone()])
+        assert old.code == 1
+        assert old.out.contains("changed since the receipt was written")
+        assert cli(["verify-receipt", "--receipt", after.clone(), src.clone()]).code == 0
+    }
+}
+
+fn empty_review() -> ReviewRecord { ReviewRecord { cert: FileDigest { path: "c", digest: "sha512:c" }, signature: "unsigned", key_id: "", lines: Vec.new() } }
+
+fn passing_proof() -> ProofRecord {
+    ProofRecord { sources: [FileDigest { path: "a.blood", digest: "sha512:a" }], strict: false, proved: 1u64, trusted: 0u64, refused: 0u64, defs: Vec.new() }
+}
+
+fn no_verifier() -> VerifierIdentity { VerifierIdentity { tool: "t", model: model_revision(), executable: FileDigest { path: "", digest: "" }, solver: "z3", openssl: "o" } }
+
+fn refusal(r: ReceiptInputs) -> str {
+    try {
+        let _ = build_receipt(r, "2027-01-01T00:00:00Z", Json.Null)?
+        ""
+    } catch { ToolError { message } => message.clone() }
+}
+
+test "a receipt cannot claim more than its records show" {
+    let ok = ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .None, compiled: .None }
+    std.test.assert_eq("passing records", refusal(ok), "")
+    let refused = passing_proof()
+    refused.refused = 1
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: refused, review: empty_review(), build: .None, compiled: .None }).contains("source proof was refused")
+    let strict = passing_proof()
+    strict.strict = true
+    strict.trusted = 1
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: strict, review: empty_review(), build: .None, compiled: .None }).contains("refused")
+    let review = empty_review()
+    review.lines.push(CheckLine { qualname: "a.f", ok: false, status: "contract-changed", message: "" })
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review, build: .None, compiled: .None }).contains("not matched")
+    let rejected = empty_review()
+    rejected.signature = "rejected"
+    assert !refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: rejected, build: .None, compiled: .None }).is_empty()
+    let spec = BuildSpec { is_blood: true, profile: "release", opt: "", lto: "", target: "", output: "app", codegen_flags: ["--release"] }
+    let tc = Toolchain { blood: "blood", backend: Backend { program: "clang", version: "v", host_target: "t" }, env: Vec.new() }
+    let leaky = SourceSet { determined: true, reason: "", files: [SourceFile { path: "src/a.blood", digest: "sha512:a", checked: true }, SourceFile { path: "src/extra.blood", digest: "sha512:x", checked: false }] }
+    let build = BuildRecord { dir: "", command: ["blood", "build"], exit: 0u8, spec, toolchain: tc, sources: leaky, artifact: FileDigest { path: "app", digest: "sha512:b" } }
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .Some(build), compiled: .None }).contains("src/extra.blood")
+    let ce = CompiledEvidence { record: FileDigest { path: "d.json", digest: "sha512:d" }, signature: "unsigned", key_id: "", profile: "release", subject: jobj() }
+    assert refusal(ReceiptInputs { alg: "sha512", verifier: no_verifier(), proof: passing_proof(), review: empty_review(), build: .None, compiled: .Some(ce) }).contains("needs a build")
+}
+
+test "gate records a build it cannot see into as such" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-gate-receipt")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        let rec = std.path.join(dir, "receipt.json")
+        let app = std.path.join(dir, "app")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let r = cli(["gate", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone(), "--artifact", app.clone(), "--", "sh", "-c", "echo built > '$app'"])
+        assert r.code == 0
+        let j = receipt_of(rec)
+        std.test.assert_eq("build", claim(j, "build"), "recorded, not proved")
+        std.test.assert_eq("sources", claim(j, "build_sources"), "not determined: not a `blood build` command")
+        let build = j.get("build") ?? jobj()
+        assert build.field_str("note").contains("not a `blood build` command")
+        assert part(j, "build", "artifact").field_str("digest").starts_with("sha512:")
+        assert part(j, "build", "toolchain").has("backend")
+        assert cli(["verify-receipt", "--receipt", rec.clone(), "--artifact", app.clone()]).code == 0
+        write(app, "rebuilt\n")
+        let changed = cli(["verify-receipt", "--receipt", rec.clone(), "--artifact", app.clone()])
+        assert changed.code == 1
+        assert changed.out.contains("not the artifact the receipt records")
+        let complete = cli(["verify-receipt", "--receipt", rec.clone(), "--require-complete"])
+        assert complete.code == 1
+        assert complete.out.contains("not determined")
+        let compiled = cli(["verify-receipt", "--receipt", rec.clone(), "--require-compiled"])
+        assert compiled.code == 1
+        assert compiled.out.contains("not checked")
+    }
+}
+
+test "no receipt without an artifact, or after a failed build" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-gate-none")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        let rec = std.path.join(dir, "receipt.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        assert cli(["gate", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone(), "--", "true"]).code == 2
+        let failed = cli(["gate", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone(), "--artifact", "x", "--", "sh", "-c", "exit 3"])
+        assert failed.code == 3
+        assert failed.out.contains("was not written")
+        assert !(std.sys.Fs.exists(rec)?)
+        let missing = cli(["gate", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone(), "--artifact", std.path.join(dir, "nothing"), "--", "true"])
+        assert missing.code == 1
+        assert !(std.sys.Fs.exists(rec)?)
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--sign", "k.key"]).code == 2
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--differential", "d.json"]).code == 2
+        assert cli(["differential", "fixtures/boundaries.blood", "--sign", "k.key"]).code == 2
+    }
+}
+
+test "a signed receipt verifies; tampering and another kind's signature do not" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(no_passphrase()) } {
+            let t = std.test.TempDir.with_prefix("bp-receipt-sig")?
+            let dir = t.path()
+            defer std.test.TempDir.close_quiet(move t)
+            let privk = std.path.join(dir, "k.key")
+            let pubk = std.path.join(dir, "k.pub")
+            assert cli(["keygen", privk.clone(), pubk.clone()]).code == 0
+            let src = copy_ledger(dir)
+            let cert = std.path.join(dir, "cert.json")
+            let rec = std.path.join(dir, "receipt.json")
+            assert cli(["certify", src.clone(), "-o", cert.clone(), "--sign", privk.clone(), "--no-replay"]).code == 0
+            assert cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone(), "--receipt", rec.clone(), "--sign", privk.clone()]).code == 0
+            let j = receipt_of(rec)
+            std.test.assert_eq("context", (j.get("signature") ?? jobj()).field_str("context"), "bloodproof-receipt/1")
+            std.test.assert_eq("cert verified", claim(j, "certificate_signature"), "verified")
+            assert part(j, "review", "certificate").field_str("key_id").starts_with("sha512:")
+            let ok = cli(["verify-receipt", "--receipt", rec.clone(), "--trust", pubk.clone(), src.clone(), "--cert", cert.clone()])
+            assert ok.code == 0
+            assert ok.out.contains("signature valid: ML-DSA-65")
+
+            // Widening a claim after signing breaks the signature.
+            write(rec, read(rec).replace("\"compiled_behavior\": \"not checked\"", "\"compiled_behavior\": \"differential record matches this toolchain and flags\""))
+            let bad = cli(["verify-receipt", "--receipt", rec.clone(), "--trust", pubk.clone()])
+            assert bad.code == 1
+            assert bad.out.contains("changed after signing")
+
+            // A certificate's signature cannot stand in for a receipt's.
+            let forged = receipt_of(rec)
+            forged.set("signature", receipt_of(cert).get("signature") ?? jobj())
+            write(rec, forged.pretty())
+            let swapped = cli(["verify-receipt", "--receipt", rec.clone(), "--trust", pubk.clone()])
+            assert swapped.code == 1
+            assert swapped.out.contains("expected `bloodproof-receipt/1`")
+        }
+    }
+}
+
+/// A Blood package holding the ledger example, for gates that run a real `blood build`.
+fn ledger_package(dir: str) -> str needs { std.sys.Fs } {
+    let pkg = std.path.join(dir, "pkg")
+    let _ = std.sys.Fs.make_dir_all(std.path.join(pkg, "src")) catch { _ => () }
+    write(std.path.join(pkg, "package.blood"), "Package {\n    name: \"ledger\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"ledger.main\"\n    toolchain: \"0.0.30\"\n    caps: [.Stdio]\n}\n")
+    write(std.path.join(pkg, "src/ledger.blood"), read("examples/ledger.blood"))
+    pkg
+}
+
+test "gate builds a real package: every compiled source checked, compiled behaviour cited" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-gate-real")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let pkg = ledger_package(dir)
+        let src = std.path.join(pkg, "src/ledger.blood")
+        let cert = std.path.join(dir, "cert.json")
+        let rec = std.path.join(dir, "receipt.json")
+        let diff = std.path.join(dir, "differential.json")
+        let fx = std.path.join(dir, "fx.blood")
+        write(fx, small_fixture())
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let d = cli(["differential", fx.clone(), "--profile", "dev", "--record", diff.clone()])
+        if d.code != 0 { std.test.fail_msg(d.out) }
+        let r = cli(["gate", src.clone(), "--cert", cert.clone(), "--receipt", rec.clone(), "--differential", diff.clone(), "--build-dir", pkg.clone(), "--", "blood", "build", "-o", "bin/ledger", "--dev"])
+        if r.code != 0 { std.test.fail_msg(r.out) }
+        let j = receipt_of(rec)
+        std.test.assert_eq("sources", claim(j, "build_sources"), "every compiled source was checked")
+        std.test.assert_eq("compiled", claim(j, "compiled_behavior"), "differential record matches this toolchain and flags")
+        std.test.assert_eq("profile", (j.get("build") ?? jobj()).field_str("profile"), "dev")
+        std.test.assert_eq("cited profile", (j.get("compiled_behavior") ?? jobj()).field_str("profile"), "dev")
+        assert part(j, "build", "toolchain").field_str("blood").starts_with("blood ")
+        let app = std.path.join(pkg, "bin/ledger")
+        let v = cli(["verify-receipt", "--receipt", rec.clone(), src.clone(), "--cert", cert.clone(), "--artifact", app.clone(), "--differential", diff.clone(), "--require-complete", "--require-compiled"])
+        if v.code != 0 { std.test.fail_msg(v.out) }
+
+        // The same record does not speak for a release build.
+        let rel = cli(["gate", src.clone(), "--cert", cert.clone(), "--differential", diff.clone(), "--build-dir", pkg.clone(), "--", "blood", "build", "-o", "bin/ledger-release", "--release"])
+        assert rel.code == 1
+        assert rel.out.contains("no profile with the build's flags")
+        assert !(std.sys.Fs.exists(std.path.join(pkg, "bin/ledger-release"))?)
+    }
+}
+
+test "gate refuses a build that compiles a source the check never saw" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-gate-extra")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let pkg = ledger_package(dir)
+        let src = std.path.join(pkg, "src/ledger.blood")
+        write(std.path.join(pkg, "src/extra.blood"), "namespace ledger\n\nfn sneaky(a: u8) -> u8 { a + 1 }\n")
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let r = cli(["gate", src.clone(), "--cert", cert.clone(), "--build-dir", pkg.clone(), "--", "blood", "build", "-o", "bin/ledger", "--dev"])
+        assert r.code == 1
+        assert r.out.contains("extra.blood")
+        assert r.out.contains("Build refused")
+        assert !(std.sys.Fs.exists(std.path.join(pkg, "bin/ledger"))?)
+    }
+}

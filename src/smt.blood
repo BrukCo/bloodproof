@@ -224,8 +224,14 @@ priv fn exit_code(e: std.sys.Exit) -> u8 {
 /// Run a program to completion, capturing its output; a non-zero exit is an answer, not a failure.
 /// The child sees the environment of the `std.sys.Env` service, so tests can layer variables over it.
 pub fn run_tool(program: str, args: [str], hint: str) -> ToolRun needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    run_tool_in("", program, args, hint)?
+}
+
+/// `run_tool` in the working directory `dir` (the current one when empty).
+pub fn run_tool_in(dir: str, program: str, args: [str], hint: str) -> ToolRun needs { std.sys.Process, std.sys.Env } fails { ToolError } {
     let cmd = std.sys.command(program)
     for a in args { cmd.args.push(a.clone()) }
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
     let env: Vec<str> = Vec.new()
     for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
     cmd.env = .Some(env)

@@ -1,0 +1,215 @@
+// The compiled differential check: cases, harness, parsing and fault injection.
+namespace bloodproof
+
+fn shows(xs: [IVal]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.show()) }
+    out
+}
+
+test "boundary values hold both ends, their neighbours and the multiplication edge" {
+    let i8s = shows(boundary_values("i8"))
+    for v in ["-128", "-127", "-16", "-2", "-1", "0", "1", "2", "16", "126", "127"] { assert i8s.contains(v) }
+    std.test.assert_eq("i8 count", "${i8s.len()}", "11")
+    let u64s = shows(boundary_values("u64"))
+    for v in ["0", "1", "2", "4294967296", "9223372036854775808", "18446744073709551614", "18446744073709551615"] { assert u64s.contains(v) }
+    std.test.assert_eq("bool", std.text.join(shows(boundary_values("bool")), ","), "false,true")
+}
+
+test "the boundaries fixture stays inside the subset and exercises every trap kind" {
+    provide { std.sys.Host } {
+        let f = load_fixture("fixtures/boundaries.blood")?
+        assert f.p.defs.len() >= 40
+        assert f.cases.len() > 2000
+        let kinds: Vec<str> = Vec.new()
+        for c in f.cases { if c.trap && !kinds.contains(c.kind) { kinds.push(c.kind.clone()) } }
+        for k in ["integer_overflow", "division_by_zero", "requires_violation", "assertion_failed"] {
+            std.test.assert_eq("trap kind $k", "${kinds.contains(k)}", "true")
+        }
+        // The interpreter's model: -7 / 2 truncates toward zero, and conversions wrap.
+        let seen = 0u64
+        for c in f.cases {
+            let t = case_text(f, c)
+            let want = if t == "boundaries.div_i8(-127, 2)" { "-63" } else if t == "boundaries.i64_to_u8(-1)" { "255" } else if t == "boundaries.div_i8(-128, -1)" || t == "boundaries.min_minus_one(0, 2)" { "trap integer_overflow" } else { "" }
+            if want.is_empty() { continue }
+            std.test.assert_eq(t, if c.trap { "trap ${c.kind}" } else { c.value.clone() }, want)
+            seen = seen + 1
+        }
+        assert seen == 4
+    }
+}
+
+fn write_fixture(dir: str, text: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir, "fx.blood")
+    write(path, text)
+    path
+}
+
+fn load_error(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load_fixture(path)?
+        ""
+    } catch { ToolError { message } => message.clone() }
+}
+
+test "a fixture must stay inside the subset and leave main to the harness" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-fx")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let m = load_error(write_fixture(dir, "namespace fx\n\npub fn main() -> u8 { 0u8 }\n"))
+        assert m.contains("the harness provides `main`")
+        let s = load_error(write_fixture(dir, "namespace fx\n\nfn f(s: str) -> u64 { s.len() }\n"))
+        assert s.contains("cannot be in a fixture")
+        let tr = load_error(write_fixture(dir, "namespace fx\n\n/// proof: trusted no\nfn f(a: u8) -> u8 { a }\n"))
+        assert tr.contains("trusted")
+    }
+}
+
+test "compiled outcomes are read from the exit code and the trap line" {
+    let v = outcome_of(0u8, "42\n", "")
+    assert !v.trap
+    std.test.assert_eq("value", v.value, "42")
+    let r = outcome_of(101u8, "", "blood blame: caller bpdiff:fx.main (expr 38)\nblood trap: requires_violation in bpdiff:fx.midpoint at src/harness.blood:95\nbacktrace:\n  #0 0x1\n")
+    assert r.trap
+    std.test.assert_eq("kind", r.kind, "requires_violation")
+    std.test.assert_eq("where", r.where_, "fx.midpoint")
+    let crash = outcome_of(128u8, "", "Segmentation fault\n")
+    assert crash.trap
+    std.test.assert_eq("crash", crash.kind, "crash (signal)")
+}
+
+test "a compiled outcome must match the interpreter's value or trap exactly" {
+    let val = DiffCase { di: 0u64, args: Vec.new(), trap: false, value: "0", kind: "", where_: "" }
+    let trapc = DiffCase { di: 0u64, args: Vec.new(), trap: true, value: "", kind: "integer_overflow", where_: "fx.sub" }
+    std.test.assert_eq("same value", compare_outcome(val, Outcome { trap: false, value: "0", kind: "", where_: "" }), "")
+    std.test.assert_eq("other value", compare_outcome(val, Outcome { trap: false, value: "1", kind: "", where_: "" }), "interpreter returns 0, compiled returns 1")
+    std.test.assert_eq("same trap", compare_outcome(trapc, Outcome { trap: true, value: "", kind: "integer_overflow", where_: "fx.sub" }), "")
+    std.test.assert_eq("missed trap", compare_outcome(trapc, Outcome { trap: false, value: "255", kind: "", where_: "" }), "interpreter traps integer_overflow in fx.sub, compiled returns 255")
+    assert !compare_outcome(trapc, Outcome { trap: true, value: "", kind: "integer_overflow", where_: "fx.other" }).is_empty()
+    assert !compare_outcome(val, Outcome { trap: true, value: "", kind: "integer_overflow", where_: "fx.sub" }).is_empty()
+}
+
+test "the harness reads every argument at run time and calls every function" {
+    provide { std.sys.Host } {
+        let f = load_fixture("fixtures/boundaries.blood")?
+        let h = harness_source(f)
+        assert h.contains("w[0] == \"add_u8\"")
+        assert h.contains("$${add_u8(bp_diff_u(w[1]).to_u8(), bp_diff_u(w[2]).to_u8())}")
+        assert h.contains("$${neg_i64(bp_diff_i(w[1]))}")
+        assert h.contains("$${pick(w[1] == \"true\", bp_diff_i(w[2]).to_i16())}")
+        for d in f.p.defs { assert h.contains("w[0] == \"${d.name}\"") }
+    }
+}
+
+test "build commands: profile, optimisation, target and output" {
+    provide { std.sys.Host } {
+        let r = parse_build_command(["blood", "build", "app.main", "--release", "-o", "bin/app"])
+        assert r.is_blood
+        std.test.assert_eq("profile", r.profile, "release")
+        std.test.assert_eq("output", r.output, "bin/app")
+        std.test.assert_eq("flags", std.text.join(r.codegen_flags, " "), "--release")
+        let d = parse_build_command(["/opt/blood/blood", "build", "-o=out", "--opt", "1", "--target=aarch64-linux-gnu", "--lto", "thin"])
+        assert d.is_blood
+        std.test.assert_eq("default profile", d.profile, "default")
+        std.test.assert_eq("opt", d.opt, "1")
+        std.test.assert_eq("target", d.target, "aarch64-linux-gnu")
+        std.test.assert_eq("lto", d.lto, "thin")
+        std.test.assert_eq("output=", d.output, "out")
+        std.test.assert_eq("flags", std.text.join(d.codegen_flags, " "), "--opt=1 --target=aarch64-linux-gnu --lto=thin")
+        assert !parse_build_command(["make", "build"]).is_blood
+        assert !parse_build_command(["blood", "test"]).is_blood
+    }
+}
+
+fn small_fixture() -> str {
+    "namespace fx\n\n@overflow(wrap)\nfn wadd(a: u8, b: u8) -> u8 { a + b }\n\nfn sub(a: u8, b: u8) -> u8 { a - b }\n\nfn quot(a: i8, b: i8) -> i8 { a / b }\n\nfn mid(a: u16, b: u16) -> u16 requires a <= b { a + (b - a) / 2 }\n"
+}
+
+// A `blood` that builds the harness, then wraps it so that `sub 2 1` answers 0:
+// the kind of wrong result a miscompile gives.
+fn fake_blood() -> str {
+    // `$$` is a literal `$` in Blood strings.
+    let out = "#!/bin/sh\nset -e\n"
+    out.push("if [ \"$$1\" = \"--version\" ]; then exec blood --version; fi\n")
+    out.push("blood \"$$@\"\n")
+    out.push("out=\"\"; prev=\"\"\n")
+    out.push("for a in \"$$@\"; do if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi; prev=\"$$a\"; done\n")
+    out.push("mv \"$$out\" \"$$out.real\"\n")
+    out.push("printf '#!/bin/sh\\n\"%s.real\" \"$$@\" | sed \"s/^1$$/0/\"\\n' \"$$out\" > \"$$out\"\n")
+    out.push("chmod +x \"$$out\"\n")
+    out
+}
+
+test "the compiled program matches the interpreter, and an injected miscompile is caught" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-diff")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let f = load_fixture(write_fixture(dir, small_fixture()))?
+        let dev = profile_named("dev") ?? Profile { name: "", flags: Vec.new() }
+        let good = run_differential(f, [dev.clone()])?
+        let shown = diff_text(f, good)
+        if !good.ok() { std.test.fail_msg(shown) }
+        assert good.results[0].checked == f.cases.len()
+        assert good.results[0].traps > 0
+        assert shown.contains("cases match the interpreter")
+
+        let fake = std.path.join(dir, "fake-blood")
+        write(fake, fake_blood())
+        let _ = run_tool("chmod", ["+x", fake.clone()], "chmod")?
+        let patch = std.sys.EnvPatch.new().set("BLOODPROOF_BLOOD", fake)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let bad = run_differential(f, [dev.clone()])?
+            assert !bad.ok()
+            let text = diff_text(f, bad)
+            assert text.contains("fx.sub(2, 1): interpreter returns 1, compiled returns 0")
+            assert text.contains("differs from BloodProof's model")
+        }
+    }
+}
+
+fn fake_toolchain(blood: str) -> Toolchain {
+    Toolchain { blood: blood.clone(), backend: Backend { program: "clang", version: "clang 21", host_target: "arm64-apple-darwin" }, env: Vec.new() }
+}
+
+fn fake_run(tc: Toolchain, profiles: [Profile], differs: str) -> DiffRun {
+    let results: Vec<ProfileResult> = Vec.new()
+    for p in profiles {
+        let mism: Vec<str> = Vec.new()
+        if p.name == differs { mism.push("fx.sub(2, 1): interpreter returns 1, compiled returns 0") }
+        results.push(ProfileResult { profile: p.name.clone(), flags: p.flags.clone(), checked: 10u64, traps: 2u64, mismatches: mism, error: "" })
+    }
+    DiffRun { toolchain: tc.clone(), results }
+}
+
+test "a differential record speaks only for its toolchain, its flags and its model" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-record")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let f = load_fixture(write_fixture(dir, small_fixture()))?
+        let dev = profile_named("dev") ?? Profile { name: "", flags: Vec.new() }
+        let rel = profile_named("release") ?? Profile { name: "", flags: Vec.new() }
+        let dflt = profile_named("default") ?? Profile { name: "", flags: Vec.new() }
+        let tc = fake_toolchain("blood 0.0.30")
+        let v = VerifierIdentity { tool: "bloodproof", model: model_revision(), executable: FileDigest { path: "", digest: "" }, solver: "z3", openssl: "OpenSSL" }
+        let rec = differential_record("sha512", f, "sha512:00", fake_run(tc, [dev.clone(), dflt.clone(), rel.clone()], "release"), v)
+        std.test.assert_eq("format", rec.field_str("format"), "bloodproof-differential/1")
+        std.test.assert_eq("claim", rec.field_str("claim"), "differs")
+        assert rec.field_str("scope").contains("not about any artifact")
+
+        let m = match_record(rec, tc, ["--dev"], model_revision())
+        assert m.ok
+        std.test.assert_eq("profile", m.profile, "dev")
+        // No flags is Blood's default profile, not release.
+        std.test.assert_eq("default", match_record(rec, tc, Vec.new<str>(), model_revision()).profile, "default")
+        assert match_record(rec, tc, ["--release"], model_revision()).reason.contains("release profile differs")
+        assert match_record(rec, tc, ["--opt=1"], model_revision()).reason.contains("no profile with the build's flags")
+        assert match_record(rec, fake_toolchain("blood 0.0.31"), ["--dev"], model_revision()).reason.contains("another toolchain")
+        let cpu = fake_toolchain("blood 0.0.30")
+        cpu.env.push(EnvVar { name: "BLOOD_CPU", value: "native" })
+        assert match_record(rec, cpu, ["--dev"], model_revision()).reason.contains("BLOOD_CPU")
+        assert match_record(rec, tc, ["--dev"], "blood-0.0.30/0").reason.contains("model")
+    }
+}

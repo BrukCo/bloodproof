@@ -1,0 +1,550 @@
+// Compiled differential check: BloodProof's interpreter against the real compiler.
+//
+// The source proof and the interpreter replay both reason about BloodProof's
+// model of Blood. Neither looks at the machine code that `blood build` makes.
+// This module does: it takes a fixture (a file of functions inside the subset,
+// with scalar parameters), runs every function on the boundary values of its
+// parameter types in the interpreter, then builds the same functions with the
+// real Blood toolchain at each profile and checks that the compiled program
+// returns the same value, or traps with the same kind in the same function.
+//
+// Inputs reach the compiled program at run time, from a file, so the C
+// backend cannot fold the cases into constants. Cases the interpreter expects
+// to return run in one process; each expected trap runs in its own, because a
+// trap ends the process.
+//
+// This is the model-against-compiler layer of BloodProof's evidence. Its
+// subject is a toolchain (Blood, its Clang backend, the flags) and the model,
+// never an artifact: a run writes a standalone differential record, and any
+// build with the same toolchain and flags can cite it. A match is evidence
+// about this toolchain on these cases. It is not a proof about the compiled
+// form of any program: see docs/DESIGN.md, "Evidence layers".
+namespace bloodproof
+
+pub struct DiffCase {
+    di: u64
+    args: Vec<IVal>
+    trap: bool
+    value: str
+    kind: str
+    where_: str
+}
+
+pub struct Fixture {
+    path: str
+    text: str
+    p: Program
+    ns: str
+    cases: Vec<DiffCase>
+}
+
+pub struct Profile {
+    name: str
+    flags: Vec<str>
+}
+
+pub struct ProfileResult {
+    profile: str
+    flags: Vec<str>
+    checked: u64
+    traps: u64
+    mismatches: Vec<str>
+    /// Set when the profile could not be checked at all (the build failed, say).
+    error: str
+}
+
+pub fn ProfileResult.ok(r: ProfileResult) -> bool { r.error.is_empty() && r.mismatches.is_empty() }
+
+/// Most cases per function; the product of the boundary values is cut here, in order.
+priv fn max_cases_per_function() -> u64 { 512u64 }
+
+/// The profile names `differential --profile` accepts, and their `blood build` flags.
+pub fn profile_named(name: str) -> Option<Profile> {
+    let flags: Vec<str> = match name {
+        "dev" => ["--dev"],
+        "release" => ["--release"],
+        "default" => Vec.new(),
+        "opt0" => ["--opt=0"],
+        "opt1" => ["--opt=1"],
+        "opt2" => ["--opt=2"],
+        "opt3" => ["--opt=3"],
+        "opts" => ["--opt=s"],
+        "optz" => ["--opt=z"],
+        _ => { return .None },
+    }
+    .Some(Profile { name: name.clone(), flags })
+}
+
+pub fn profile_names() -> str { "dev, release, default, opt0, opt1, opt2, opt3, opts, optz" }
+
+// ---- cases ---------------------------------------------------------------------------
+
+priv fn push_boundary(mut xs: Vec<IVal>, v: std.bigint.BigInt) {
+    for x in xs { if x is .Int { v: y } { if y == v { return } } }
+    xs.push(IVal.Int { v: v.clone() })
+}
+
+/// Boundary values of a scalar type: both ends and their neighbours, -2..2,
+/// and 2^(n/2) (the edge of multiplication), plus 2^(n-1) for unsigned types.
+pub fn boundary_values(ty: str) -> Vec<IVal> {
+    let out: Vec<IVal> = Vec.new()
+    if ty == "bool" {
+        out.push(IVal.Bool { v: false })
+        out.push(IVal.Bool { v: true })
+        return out
+    }
+    let lo = lo_of(ty)
+    let hi = hi_of(ty)
+    let one = big("1")
+    let half = std.bigint.BigInt.from_u64(1u64 << (bits(ty) / 2))
+    push_boundary(mut out, lo.clone())
+    push_boundary(mut out, lo.add(one))
+    if is_signed(ty) {
+        push_boundary(mut out, half.neg())
+        push_boundary(mut out, big("-2"))
+        push_boundary(mut out, big("-1"))
+    }
+    push_boundary(mut out, big("0"))
+    push_boundary(mut out, one.clone())
+    push_boundary(mut out, big("2"))
+    push_boundary(mut out, half.clone())
+    if !is_signed(ty) { push_boundary(mut out, big(pow2_text(bits(ty) - 1))) }
+    push_boundary(mut out, hi.sub(one))
+    push_boundary(mut out, hi.clone())
+    out
+}
+
+/// Every combination of the parameters' boundary values, up to the per-function cap.
+priv fn argument_tuples(params: [Param]) -> Vec<Vec<IVal>> {
+    let out: Vec<Vec<IVal>> = [Vec.new()]
+    for prm in params {
+        let vals = boundary_values(prm.ty)
+        let next: Vec<Vec<IVal>> = Vec.new()
+        for prefix in out {
+            for v in vals {
+                if next.len() >= max_cases_per_function() { break }
+                let t = prefix.clone()
+                t.push(v.clone())
+                next.push(t)
+            }
+        }
+        out = next
+    }
+    out
+}
+
+/// What the interpreter says each case does. Cases it cannot decide (its own
+/// depth or step limits) are left out.
+pub fn expected_cases(p: Program) -> Vec<DiffCase> {
+    let out: Vec<DiffCase> = Vec.new()
+    let it = Interpreter.new(200u64)
+    for di in 0..p.defs.len() {
+        let d = p.defs[di]
+        for args in argument_tuples(d.params) {
+            let c = try {
+                let v = it.run(p, di, args)?
+                DiffCase { di, args: args.clone(), trap: false, value: v.show(), kind: "", where_: "" }
+            } catch {
+                Stop.Trap { kind, where_, .. } => DiffCase { di, args: args.clone(), trap: true, value: "", kind: kind.clone(), where_: where_.clone() },
+                Stop.Ret { value } => DiffCase { di, args: args.clone(), trap: false, value: value.show(), kind: "", where_: "" },
+            }
+            if c.trap && (c.kind == "stack_exhaustion" || c.kind == "step_budget_exceeded" || c.kind.starts_with("unmodelled")) { continue }
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Why a definition cannot be part of a fixture, or "" when it can.
+priv fn unfit(d: Def) -> str {
+    if d.kind != "fn" { return "a `${d.kind}`: fixtures hold functions only" }
+    if d.name == "main" { return "the harness provides `main`" }
+    if d.trusted.is_some() { return "trusted: a fixture function must be inside the subset" }
+    if d.unsupported is .Some(why) { return "outside the subset: $why" }
+    if d.unsupported_signature is .Some(why) { return "outside the subset: $why" }
+    if d.body.is_none() { return "outside the subset" }
+    for prm in d.params { if !is_scalar(prm.ty) { return "parameter `${prm.name}: ${prm.ty}` is not an integer or bool" } }
+    if !is_scalar(d.ret) { return "returns `${d.ret}`, not an integer or bool" }
+    ""
+}
+
+/// Read a fixture, check that it is inside the subset, and work out its cases.
+pub fn load_fixture(path: str) -> Fixture needs { std.sys.Fs } fails { ToolError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ToolError { message: "$path: cannot read the fixture" } }
+    let m = parse_source(path, text) catch {
+        LexError { message, line, col } => fail ToolError { message: "$path: $message at $line:$col" }
+    }
+    let p = Program.new([m])
+    if p.defs.is_empty() { fail ToolError { message: "$path: the fixture has no functions" } }
+    let ns = p.defs[0].ns.clone()
+    for d in p.defs {
+        let why = unfit(d)
+        if !why.is_empty() { fail ToolError { message: "$path: ${d.qualname} cannot be in a fixture: $why" } }
+        if d.ns != ns { fail ToolError { message: "$path: a fixture has one namespace; ${d.qualname} is not in $ns" } }
+    }
+    let cases = expected_cases(p)
+    Fixture { path: path.clone(), text: text.clone(), p, ns, cases }
+}
+
+// ---- the harness ---------------------------------------------------------------------------
+
+priv fn arg_expr(ty: str, word: str) -> str {
+    if ty == "bool" { return "$word == \"true\"" }
+    if ty == "u64" { return "bp_diff_u($word)" }
+    if ty == "i64" { return "bp_diff_i($word)" }
+    if is_signed(ty) { "bp_diff_i($word).to_$ty()" } else { "bp_diff_u($word).to_$ty()" }
+}
+
+/// The fixture with a generated `main`: it reads `name arg...` lines from the
+/// file named by its first argument and prints one result per line.
+pub fn harness_source(f: Fixture) -> str {
+    let out = f.text.clone()
+    out.push("\n\n// ---- generated by `bloodproof differential`: not part of the fixture ----\n\n")
+    out.push("/// proof: trusted generated differential harness\n")
+    out.push("pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {\n")
+    out.push("    let a = std.os.args()\n")
+    out.push("    if a.len() < 1 { return 2u8 }\n")
+    out.push("    let text = std.sys.Fs.read_text(a[0]) catch { _ => return 2u8 }\n")
+    out.push("    let out = \"\"\n")
+    out.push("    for line in text.lines() {\n")
+    out.push("        let w = line.split(\" \")\n")
+    let first = true
+    for d in f.p.defs {
+        let args: Vec<str> = Vec.new()
+        for k in 0..d.params.len() { args.push(arg_expr(d.params[k].ty, "w[${k + 1}]")) }
+        out.push(if first { "        if" } else { " else if" })
+        out.push(" w[0] == \"${d.name}\" {\n")
+        // `$$` is a literal `$` in Blood strings, so this writes `out.push("${f(args)}\n")`.
+        out.push("            out.push(\"$${${d.name}(${std.text.join(args, ", ")})}\\n\")\n")
+        out.push("        }")
+        first = false
+    }
+    out.push("\n    }\n")
+    out.push("    let _ = std.sys.Stdio.write_out(out) catch { _ => () }\n")
+    out.push("    0u8\n")
+    out.push("}\n\n")
+    out.push("priv fn bp_diff_u(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0u64 } }\n\n")
+    out.push("priv fn bp_diff_i(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0i64 } }\n")
+    out
+}
+
+priv fn case_line(f: Fixture, c: DiffCase) -> str {
+    let out = f.p.defs[c.di].name.clone()
+    for a in c.args {
+        out.push(" ")
+        out.push(a.show())
+    }
+    out
+}
+
+pub fn case_text(f: Fixture, c: DiffCase) -> str {
+    let shown: Vec<str> = Vec.new()
+    for a in c.args { shown.push(a.show()) }
+    "${f.p.defs[c.di].qualname}(${std.text.join(shown, ", ")})"
+}
+
+/// The Blood release number, e.g. `0.0.30` from `blood 0.0.30 (#76630ce8, ...)`.
+priv fn release_of(version: str) -> str {
+    let words = version.split(" ")
+    if words.len() >= 2 { words[1].clone() } else { "0.0.30" }
+}
+
+/// Write the harness package into `dir`.
+pub fn write_harness(f: Fixture, dir: str, blood_release: str) needs { std.sys.Fs } fails { ToolError } {
+    let src = std.path.join(dir, "src")
+    std.sys.Fs.make_dir_all(src) catch { _ => fail ToolError { message: "cannot create $src" } }
+    let pkg = "Package {\n    name: \"bpdiff\"\n    version: \"0.0.0\"\n    src: \"src\"\n    entry: \"${f.ns}.main\"\n    toolchain: \"$blood_release\"\n    caps: [.Fs, .Env, .Stdio]\n}\n"
+    write_file(std.path.join(dir, "package.blood"), pkg)?
+    write_file(std.path.join(src, "harness.blood"), harness_source(f))?
+}
+
+// ---- running and comparing --------------------------------------------------------------------
+
+/// What one compiled run did.
+pub struct Outcome {
+    trap: bool
+    value: str
+    kind: str
+    where_: str
+}
+
+/// Read a compiled run: its value, or the `blood trap: KIND in PKG:FN at ...` line.
+pub fn outcome_of(code: u8, stdout: str, stderr: str) -> Outcome {
+    if code == 0 { return Outcome { trap: false, value: stdout.trim(), kind: "", where_: "" } }
+    for line in stderr.lines() {
+        let l = line.trim()
+        if !l.starts_with("blood trap: ") { continue }
+        let rest = l[12..l.len()].clone()
+        let sp = rest.find(" in ") catch { _ => rest.len() }
+        let kind = rest[0..sp].clone()
+        let where_ = if sp < rest.len() {
+            let loc = rest[sp + 4..rest.len()].clone()
+            let at = loc.find(" at ") catch { _ => loc.len() }
+            let full = loc[0..at].clone()
+            let colon = full.find(":") catch { _ => 0u64 }
+            if full.contains(":") { full[colon + 1..full.len()].clone() } else { full }
+        } else { "" }
+        return Outcome { trap: true, value: "", kind, where_ }
+    }
+    let exit_kind = if code == 128 { "crash (signal)" } else { "exit $code" }
+    Outcome { trap: true, value: "", kind: exit_kind, where_: "" }
+}
+
+/// "" when the compiled outcome matches the interpreter, else what differs.
+pub fn compare_outcome(c: DiffCase, o: Outcome) -> str {
+    let expected = if c.trap { "traps ${c.kind} in ${c.where_}" } else { "returns ${c.value}" }
+    let got = if o.trap { if o.where_.is_empty() { "ends with ${o.kind}" } else { "traps ${o.kind} in ${o.where_}" } } else { "returns ${o.value}" }
+    if c.trap == o.trap && (if c.trap { c.kind == o.kind && c.where_ == o.where_ } else { c.value == o.value }) { return "" }
+    "interpreter $expected, compiled $got"
+}
+
+priv fn run_cases(mut scratch: Scratch, exe: str, lines: [str]) -> ToolRun needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let path = scratch.file("cases")
+    let text = std.text.join(lines.to_vec(), "\n")
+    text.push("\n")
+    write_file(path, text)?
+    run_tool(exe, [path], "the differential harness did not start")?
+}
+
+priv fn check_one(mut scratch: Scratch, f: Fixture, exe: str, c: DiffCase, mut r: ProfileResult) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let run = run_cases(mut scratch, exe, [case_line(f, c)])?
+    let diff = compare_outcome(c, outcome_of(run.code, run.stdout, run.stderr))
+    if !diff.is_empty() { r.mismatches.push("${case_text(f, c)}: $diff") }
+    r.checked = r.checked + 1
+    if c.trap { r.traps = r.traps + 1 }
+}
+
+/// Build the harness with one profile and compare every case.
+pub fn check_profile(mut scratch: Scratch, f: Fixture, pkg_dir: str, prof: Profile) -> ProfileResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let r = ProfileResult { profile: prof.name.clone(), flags: prof.flags.clone(), checked: 0u64, traps: 0u64, mismatches: Vec.new(), error: "" }
+    let exe = std.path.join(pkg_dir, "harness-${prof.name}")
+    let done = try {
+        let args: Vec<str> = ["build", "-o", exe.clone()]
+        for fl in prof.flags { args.push(fl.clone()) }
+        let b = run_tool_in(pkg_dir, blood_program(), args, "install Blood or set BLOODPROOF_BLOOD")?
+        if b.code != 0 {
+            let lines = b.stderr.trim().lines()
+            let shown = if lines.is_empty() { b.stdout.trim() } else { lines[0].clone() }
+            r.error = "blood build failed: $shown"
+            return r
+        }
+        // Expected returns: one process for all of them.
+        let values: Vec<DiffCase> = Vec.new()
+        let value_lines: Vec<str> = Vec.new()
+        for c in f.cases {
+            if !c.trap {
+                values.push(c.clone())
+                value_lines.push(case_line(f, c))
+            }
+        }
+        if !values.is_empty() {
+            let run = run_cases(mut scratch, exe, value_lines)?
+            let outs = run.stdout.lines()
+            if run.code == 0 && outs.len() == values.len() {
+                for k in 0..values.len() {
+                    let diff = compare_outcome(values[k], Outcome { trap: false, value: outs[k].trim(), kind: "", where_: "" })
+                    if !diff.is_empty() { r.mismatches.push("${case_text(f, values[k])}: $diff") }
+                    r.checked = r.checked + 1
+                }
+            } else {
+                // Something trapped or the output is short: find which, one case at a time.
+                for c in values { check_one(mut scratch, f, exe, c, mut r)? }
+            }
+        }
+        // Expected traps: one process each.
+        for c in f.cases { if c.trap { check_one(mut scratch, f, exe, c, mut r)? } }
+        true
+    } catch {
+        ToolError { message } => {
+            r.error = message.clone()
+            false
+        }
+    }
+    if !done && r.error.is_empty() { r.error = "not checked" }
+    r
+}
+
+pub struct DiffRun {
+    toolchain: Toolchain
+    results: Vec<ProfileResult>
+}
+
+pub fn DiffRun.ok(d: DiffRun) -> bool {
+    for r in d.results { if !r.ok() { return false } }
+    !d.results.is_empty()
+}
+
+/// Build and compare the fixture under every profile.
+pub fn run_differential(f: Fixture, profiles: [Profile]) -> DiffRun needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let blood = blood_version()?
+    let toolchain = current_toolchain()
+    let scratch = Scratch.open()?
+    let results: Vec<ProfileResult> = Vec.new()
+    let pkg_dir = std.path.join(scratch.dir, "harness")
+    let wrote = try { write_harness(f, pkg_dir, release_of(blood))?
+        "" } catch { ToolError { message } => message.clone() }
+    if !wrote.is_empty() {
+        scratch.close()
+        fail ToolError { message: wrote }
+    }
+    for prof in profiles { results.push(check_profile(mut scratch, f, pkg_dir, prof)) }
+    scratch.close()
+    DiffRun { toolchain, results }
+}
+
+priv fn count_traps(f: Fixture) -> u64 {
+    let n = 0u64
+    for c in f.cases { if c.trap { n = n + 1 } }
+    n
+}
+
+/// The human-readable report.
+pub fn diff_text(f: Fixture, d: DiffRun) -> str {
+    let out = "BloodProof differential: ${f.path} (${f.p.defs.len()} functions, ${f.cases.len()} boundary cases, ${count_traps(f)} expected traps)\n"
+    out.push("  ${d.toolchain.blood}\n  backend ${d.toolchain.backend.program}: ${d.toolchain.backend.version} (${d.toolchain.backend.host_target})\n\n")
+    for r in d.results {
+        let name = pad(r.profile, 8u64)
+        if !r.error.is_empty() {
+            out.push("  ✗ $name  not checked: ${r.error}\n")
+        } else if r.mismatches.is_empty() {
+            out.push("  ✓ $name  ${r.checked} cases match the interpreter\n")
+        } else {
+            out.push("  ✗ $name  ${r.mismatches.len()} of ${r.checked} cases differ from the interpreter\n")
+            let shown = std.num.min(r.mismatches.len(), 20u64)
+            for k in 0..shown { out.push("      ${r.mismatches[k]}\n") }
+            if r.mismatches.len() > shown { out.push("      ... and ${r.mismatches.len() - shown} more\n") }
+        }
+    }
+    out.push("\n")
+    out.push(if d.ok() {
+        "Compiled behaviour matches the interpreter on every case. This is evidence about this toolchain on these cases, not a proof about any other program.\n"
+    } else {
+        "Compiled behaviour differs from BloodProof's model of Blood. Proofs assume that model: do not trust compiled results from this toolchain and profile until the difference is explained.\n"
+    })
+    out
+}
+
+// ---- the differential record --------------------------------------------------------------
+
+pub fn differential_format() -> str { "bloodproof-differential/1" }
+
+pub fn differential_scope() -> str {
+    "The fixture's boundary cases, built by this toolchain with each profile's flags, against the verifier's model of Blood. It is about the toolchain and the model, not about any artifact."
+}
+
+/// The standalone record of one differential run. Its subject is the toolchain
+/// identity, the profiles' flags and the fixture: any build with the same
+/// toolchain and flags can cite it, under the same model revision.
+pub fn differential_record(alg: str, f: Fixture, fixture_digest: str, d: DiffRun, verifier: VerifierIdentity) -> Json needs { std.sys.Clock } {
+    let j = jobj()
+    j.set("format", jstr(differential_format()))
+    j.set("created", jstr(now_rfc3339()))
+    j.set("hash", jstr(alg))
+    j.set("claim", jstr(if d.ok() { "matched" } else { "differs" }))
+    j.set("scope", jstr(differential_scope()))
+    let subject = jobj()
+    subject.set("toolchain", d.toolchain.json())
+    let fx = jobj()
+    fx.set("path", jstr(f.path))
+    fx.set("digest", jstr(fixture_digest))
+    fx.set("functions", jnum(f.p.defs.len()))
+    fx.set("cases", jnum(f.cases.len()))
+    subject.set("fixture", fx)
+    j.set("subject", subject)
+    j.set("verifier", verifier.json())
+    let profs: Vec<Json> = Vec.new()
+    for r in d.results {
+        let pj = jobj()
+        pj.set("profile", jstr(r.profile))
+        pj.set("flags", jstrs(r.flags))
+        pj.set("claim", jstr(if r.ok() { "matched" } else if r.error.is_empty() { "differs" } else { "not checked" }))
+        pj.set("checked", jnum(r.checked))
+        pj.set("traps", jnum(r.traps))
+        if !r.error.is_empty() { pj.set("error", jstr(r.error)) }
+        pj.set("differences", jstrs(r.mismatches))
+        profs.push(pj)
+    }
+    j.set("profiles", Json.Arr { items: profs })
+    j
+}
+
+pub fn write_differential(path: str, record: Json) needs { std.sys.Fs } fails { ToolError } {
+    let text = record.pretty()
+    text.push("\n")
+    write_file(path, text)?
+}
+
+pub fn load_differential(path: str) -> Json needs { std.sys.Fs } fails { ToolError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ToolError { message: "$path: cannot read the differential record" } }
+    let r = parse_json(text) catch { _ => fail ToolError { message: "$path: not valid JSON" } }
+    if r.field_str("format") != differential_format() { fail ToolError { message: "$path: not a ${differential_format()} file" } }
+    r
+}
+
+priv fn strs_of(j: Json) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if j is .Arr { items } { for x in items { out.push(x.str_or("")) } }
+    out
+}
+
+/// Does a differential record speak for a build with this toolchain and these
+/// flags, under this model? The profile it matched, or why it does not.
+pub struct RecordMatch {
+    ok: bool
+    profile: str
+    reason: str
+}
+
+priv fn no_match(why: str) -> RecordMatch { RecordMatch { ok: false, profile: "", reason: why.clone() } }
+
+pub fn match_record(record: Json, tc: Toolchain, flags: [str], model: str) -> RecordMatch {
+    let recorded_model = (record.get("verifier") ?? jobj()).field_str("model")
+    if recorded_model != model { return no_match("it was made under model $recorded_model; this verifier's model is $model") }
+    let rtc = toolchain_from((record.get("subject") ?? jobj()).get("toolchain") ?? jobj())
+    let diff = rtc.difference(tc)
+    if !diff.is_empty() { return no_match("it is about another toolchain: $diff") }
+    let seen: Vec<str> = Vec.new()
+    if record.get("profiles") is .Some(ps) {
+        if ps is .Arr { items } {
+            for pj in items {
+                let pflags = strs_of(pj.get("flags") ?? jarr())
+                seen.push("${pj.field_str("profile")} [${std.text.join(pflags.clone(), " ")}]")
+                if !same_flags(pflags, flags) { continue }
+                if pj.field_str("claim") != "matched" { return no_match("its ${pj.field_str("profile")} profile ${pj.field_str("claim")}") }
+                return RecordMatch { ok: true, profile: pj.field_str("profile"), reason: "" }
+            }
+        }
+    }
+    no_match("it has no profile with the build's flags [${std.text.join(flags.to_vec(), " ")}] (it has ${std.text.join(seen, ", ")})")
+}
+
+// ---- compiled-behaviour evidence for a run ------------------------------------------------
+
+/// What a run cites about compiled behaviour: the differential record that
+/// matched its toolchain and flags, or nothing.
+pub struct CompiledEvidence {
+    record: FileDigest
+    signature: str
+    key_id: str
+    profile: str
+    subject: Json
+}
+
+pub fn compiled_scope() -> str {
+    "The cited differential record's cases, for this build's toolchain and flags. Evidence about the toolchain and the model; not about this artifact."
+}
+
+pub fn CompiledEvidence.claim(c: CompiledEvidence) -> str { "differential record matches this toolchain and flags" }
+
+pub fn CompiledEvidence.json(c: CompiledEvidence) -> Json {
+    let j = jobj()
+    j.set("claim", jstr(c.claim()))
+    j.set("scope", jstr(compiled_scope()))
+    let r = c.record.json()
+    if !c.key_id.is_empty() { r.set("key_id", jstr(c.key_id)) }
+    j.set("record", r)
+    j.set("signature", jstr(c.signature))
+    j.set("profile", jstr(c.profile))
+    j.set("subject", c.subject.clone())
+    j
+}
