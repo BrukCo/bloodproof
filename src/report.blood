@@ -17,6 +17,7 @@ priv fn mark(verdict: str) -> str {
     match verdict {
         "proved" => "✓",
         "trusted" => "!",
+        "unclaimed" => "·",
         "unknown" => "?",
         _ => "✗",
     }
@@ -79,6 +80,7 @@ pub fn text_report(p: Program, results: [DefResult], do_replay: bool) -> str {
     }
     let proved = 0u64
     let trusted: Vec<str> = Vec.new()
+    let unclaimed: Vec<str> = Vec.new()
     let failed = 0u64
     for r in results {
         let d = p.defs[r.di]
@@ -87,7 +89,7 @@ pub fn text_report(p: Program, results: [DefResult], do_replay: bool) -> str {
             if d.wrap { "$n obligation(s) proved (@overflow(wrap): arithmetic wraps by design)" } else { "$n obligation(s) proved" }
         } else if r.verdict == "trusted" {
             "not proved: ${r.reason}"
-        } else if r.verdict == "unsupported" {
+        } else if r.verdict == "unsupported" || r.verdict == "unclaimed" {
             r.reason.clone()
         } else {
             let bad = 0u64
@@ -113,13 +115,39 @@ pub fn text_report(p: Program, results: [DefResult], do_replay: bool) -> str {
                 if !msg.is_empty() { out.push("        replay: $msg\n") }
             }
         }
-        if r.verdict == "trusted" { trusted.push(d.qualname.clone()) } else if r.ok() { proved = proved + 1 } else { failed = failed + 1 }
+        if r.verdict == "trusted" {
+            trusted.push(d.qualname.clone())
+        } else if r.verdict == "unclaimed" {
+            unclaimed.push(d.qualname.clone())
+        } else if r.ok() {
+            proved = proved + 1
+        } else {
+            failed = failed + 1
+        }
     }
-    out.push("\n$proved proved, ${trusted.len()} trusted, $failed refused.")
-    if failed == 0 && trusted.is_empty() { out.push(" Every definition has its proof.") }
+    out.push("\n$proved proved, ${trusted.len()} trusted, ${unclaimed.len()} unclaimed, $failed refused.")
+    if failed == 0 && trusted.is_empty() {
+        out.push(if unclaimed.is_empty() { " Every definition has its proof." } else { " Every claim has its proof." })
+    }
     out.push("\n")
     if !trusted.is_empty() { out.push("Trusted base: ${std.text.join(trusted, ", ")}\n") }
+    if !unclaimed.is_empty() { out.push("Unclaimed (no contract, nothing proved depends on them): ${std.text.join(unclaimed, ", ")}\n") }
     out
+}
+
+/// Did a replay run an input that meets the `requires` into a real trap (or silent wrap)?
+pub fn replay_fails(msg: str) -> bool {
+    msg.starts_with("confirmed") || msg.starts_with("this input first hits")
+}
+
+/// The verdict in `pkg/verify`'s `Proof` vocabulary, for agents that already
+/// speak it. Only evidence maps: a trusted or unclaimed definition is not.
+pub fn verify_verdict(verdict: str, violated: bool) -> Json {
+    match verdict {
+        "proved" => jstr("Proved"),
+        "trusted" | "unclaimed" => Json.Null,
+        _ => jstr(if violated { "Violated" } else { "Unknown" }),
+    }
 }
 
 pub fn json_report(p: Program, results: [DefResult], do_replay: bool) -> Json {
@@ -129,6 +157,7 @@ pub fn json_report(p: Program, results: [DefResult], do_replay: bool) -> Json {
         if !r.ok() { all_ok = false }
         let d = p.defs[r.di]
         let obs = jarr()
+        let violated = false
         for ob in r.obligations {
             let cx = jobj()
             for c in ob.counterexample { cx.set(c.key, jstr(c.value)) }
@@ -143,7 +172,13 @@ pub fn json_report(p: Program, results: [DefResult], do_replay: bool) -> Json {
             o.set("missing_proof", jbool(ob.missing))
             o.set("counterexample", cx)
             o.set("inputs", inputs)
-            o.set("replay", if do_replay && ob.status == "refuted" { jstr(replay(p, r, ob)) } else { Json.Null })
+            if do_replay && ob.status == "refuted" {
+                let msg = replay(p, r, ob)
+                if replay_fails(msg) { violated = true }
+                o.set("replay", jstr(msg))
+            } else {
+                o.set("replay", Json.Null)
+            }
             obs.push(o)
         }
         let e = jobj()
@@ -152,6 +187,8 @@ pub fn json_report(p: Program, results: [DefResult], do_replay: bool) -> Json {
         e.set("file", jstr(d.file))
         e.set("line", jnum(d.line))
         e.set("verdict", jstr(r.verdict))
+        e.set("verify", verify_verdict(r.verdict, violated))
+        e.set("claimed_because", if r.claimed.is_empty() { Json.Null } else { jstr(r.claimed) })
         e.set("reason", if r.reason.is_empty() { Json.Null } else { jstr(r.reason) })
         e.set("callees", jstrs(r.callees))
         e.set("obligations", obs)

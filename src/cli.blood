@@ -4,7 +4,7 @@
 // own module (verifier, proof, certificate, build, differential), and the
 // receipt module binds them; see docs/DESIGN.md, "Evidence layers".
 //
-// Exit status: 0 when every definition has its proof (and the certificate
+// Exit status: 0 when every claim has its proof (and the certificate
 // matches), 1 when something is refused, 2 for usage errors or a missing tool.
 namespace bloodproof
 
@@ -36,11 +36,12 @@ pub struct Options {
 priv fn usage() -> str {
     "usage: bloodproof <command> [options]
 
-Every Blood definition carries its proof: verify, certify and gate builds.
+Every claim in Blood code is proved before it builds: verify, certify and gate builds.
 
 commands:
-  prove FILE...        prove every definition; exit 1 if any is refused
-                         --json  --no-replay  --strict  --timeout MS
+  prove FILE...        prove every claimed definition; exit 1 if any is refused
+                         --json  --no-replay  --timeout MS
+                         --strict  claim every definition, and allow no trusted ones
   certify FILE...      prove, then write a certificate pinning each contract
                          -o, --output PATH (bloodproof.cert.json)  --hash sha512|sha3-512
                          --sign KEY (ML-DSA private key, PEM)  --no-replay  --strict  --timeout MS
@@ -208,7 +209,7 @@ priv fn prove_files(o: Options, mut out: str) -> Option<Run> needs { std.sys.Pro
         return .None
     }
     let .Some(p) = load(o.files, mut out) else { return .None }
-    let results = verify(p, o.timeout_ms) catch {
+    let results = verify(p, o.timeout_ms, o.strict) catch {
         ToolError { message } => {
             out.push("bloodproof: $message\n")
             return .None
@@ -225,7 +226,7 @@ priv fn cmd_prove(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.s
         out.push("\n")
     } else {
         out.push(text_report(run.p, run.results, o.replay))
-        if bad { out.push("Build refused: not every definition has its proof.\n") }
+        if bad { out.push("Build refused: not every claim has its proof.\n") }
     }
     if bad { 1u8 } else { 0u8 }
 }
@@ -321,7 +322,10 @@ priv fn run_check(o: Options, mut out: str) -> CheckOutcome needs { std.sys.Proc
         if !l.ok { ok = false }
     }
     out.push("\n")
-    out.push(if ok { "Every definition has its proof, and the certificate matches.\n" } else { "Check failed.\n" })
+    let unclaimed = false
+    for r in run.results { if r.verdict == "unclaimed" { unclaimed = true } }
+    let proved_all = if unclaimed { "Every claim has its proof" } else { "Every definition has its proof" }
+    out.push(if ok { "$proved_all, and the certificate matches.\n" } else { "Check failed.\n" })
     CheckOutcome { ok, alg, run: .Some(run), lines, sig }
 }
 

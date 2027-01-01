@@ -78,6 +78,8 @@ pub fn build_cert(p: Program, results: [DefResult], prints: [Prints], solver: st
         e.set("callees", jstrs(r.callees))
         if r.verdict == "trusted" {
             e.set("trusted_reason", jstr(r.reason))
+        } else if r.verdict == "unclaimed" {
+            e.set("unclaimed_reason", jstr(r.reason))
         } else {
             let obs: Vec<Json> = Vec.new()
             for ob in r.obligations {
@@ -119,7 +121,7 @@ pub fn load_cert(path: str) -> Json needs { std.sys.Fs } fails { ToolError } {
 pub struct CheckLine {
     qualname: str
     ok: bool
-    /// A stable code for receipts: contract-match, body-changed, trusted-source-match, or a failure code.
+    /// A stable code for receipts: contract-match, body-changed, trusted-source-match, unclaimed-match, or a failure code.
     status: str
     message: str
 }
@@ -151,6 +153,16 @@ pub fn check_cert(p: Program, results: [DefResult], prints: [Prints], cert: Json
                 out.push(line(q, false, "trusted-source-changed", "trusted, and its source changed since it was reviewed"))
             } else {
                 out.push(line(q, true, "trusted-source-match", "trusted, source unchanged since review (${r.reason})"))
+            }
+            continue
+        }
+        if r.verdict == "unclaimed" {
+            // Deleting a contract is the cheapest way out of a proof: a claim
+            // that was certified may only be withdrawn by a new review.
+            if certified == "unclaimed" {
+                out.push(line(q, true, "unclaimed-match", "unclaimed, as certified"))
+            } else {
+                out.push(line(q, false, "claim-withdrawn", "unclaimed now, but certified as $certified: its claim was withdrawn"))
             }
             continue
         }

@@ -2,7 +2,7 @@
 
 # 🩸 BloodProof
 
-**Every Blood function carries its proof, or it doesn't build.**
+**Every claim in your Blood code is proved for every input, or it doesn't build.**
 
 A verifier and build gate for the [Blood](https://github.com/anomalyco/blood) programming language, in the spirit of Anthropic's [Rattle](https://github.com/anthropics/rattle).
 
@@ -81,10 +81,20 @@ bin/bloodproof prove examples/requires_gap.blood  # ❌ refused, with counterexa
 bin/bloodproof prove examples/traps.blood         # ❌ overflow, division by zero, silent wraps
 ```
 
-That's it. `prove` exits `0` when every definition has its proof, `1` when any is refused, and `2` on a usage error or a missing tool, so it drops straight into CI.
+That's it. `prove` exits `0` when every claim has its proof, `1` when any is refused, and `2` on a usage error or a missing tool, so it drops straight into CI.
 
 > [!TIP]
 > BloodProof finds `z3` and `openssl` on your `PATH`. Point it elsewhere with `BLOODPROOF_Z3=/path/to/z3` or `BLOODPROOF_OPENSSL=/path/to/openssl` (macOS ships LibreSSL as `/usr/bin/openssl`, which has no ML-DSA).
+
+### 🤖 With a coding agent
+
+Paste this into your coding agent:
+
+```text
+Set up BloodProof from https://github.com/BrukCo/bloodproof and read skills/bloodproof/SKILL.md.
+```
+
+The [skill](skills/bloodproof/SKILL.md) works like Blood's own. It covers the loop (`prove --json`, read `verdict`, `verify`, `claimed_because` and the counterexample, then fix), how to fix each verdict, and what an agent must never do to get a build through: add `trusted` to silence a refusal, delete or weaken a contract, or edit a certificate or receipt by hand.
 
 ---
 
@@ -133,7 +143,7 @@ fn discount(price: u64, percent: u64) -> u64
 ```
   ✓ shop.discount  PROVED      3 obligation(s) proved
 
-1 proved, 0 trusted, 0 refused. Every definition has its proof.
+1 proved, 0 trusted, 0 unclaimed, 0 refused. Every definition has its proof.
 ```
 
 🎉 No overflow, and a discount never exceeds the price, for **every** valid input. It is still plain Blood, so `blood` compiles it unchanged. Every caller of `discount` now has to prove that it passes a `percent` of at most 100.
@@ -179,7 +189,7 @@ For each function, BloodProof checks:
 
 | Command | What it does |
 |---|---|
-| `bloodproof prove FILES...` | Prove every definition. Exit 1 if any is refused. `--json` for machine output. |
+| `bloodproof prove FILES...` | Prove every [claimed](#what-gets-proved) definition. Exit 1 if any is refused. `--json` for machine output. |
 | `bloodproof certify FILES... -o cert.json [--sign KEY]` | Prove, then write a certificate (optionally signed). |
 | `bloodproof check FILES... --cert cert.json [--trust KEY.pub]` | Re-prove and compare with the certificate. Your CI gate. |
 | `bloodproof gate FILES... --cert cert.json -- <build cmd>` | Run the build **only** if `check` passes. |
@@ -191,7 +201,7 @@ For each function, BloodProof checks:
 | `bloodproof keygen signing.key signing.pub.pem` | Make an ML-DSA-65 key pair. |
 | `bloodproof verify-cert --cert cert.json --trust KEY.pub` | Verify a certificate's signature only. |
 
-Add `--strict` to refuse `trusted` definitions too.
+Add `--strict` to claim every definition and refuse `trusted` ones too: Rattle's full rule.
 
 ### Proof annotations
 
@@ -210,7 +220,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } { ... }
 | Annotation | Use it when |
 |---|---|
 | `/// proof: decreases <expr>` | the function is recursive. The measure must stay ≥ 0 and shrink on every recursive call. |
-| `/// proof: trusted <reason>` | BloodProof can't model the function (I/O, strings, loops...). It is listed in the **trusted base** and pinned by the certificate. |
+| `/// proof: trusted <reason>` | something claims a function BloodProof can't model (I/O, strings, loops...), and a human vouches for it. It is listed in the **trusted base** and pinned by the certificate. |
 
 ### Verdicts
 
@@ -221,9 +231,34 @@ pub fn main() -> u8 needs { std.sys.Stdio } { ... }
 | ✗ `REFUTED` | a counterexample exists, replayed on the interpreter | ❌ refused |
 | ✗ `UNPROVED` | a proof annotation is missing (e.g. `decreases`) | ❌ refused |
 | ? `UNKNOWN` | the solver timed out (try `--timeout`) | ❌ refused |
-| ✗ `UNSUPPORTED` | outside what BloodProof can model | ❌ refused |
+| ✗ `UNSUPPORTED` | claimed, but outside what BloodProof can model | ❌ refused |
+| · `UNCLAIMED` | outside the subset, makes no claim, and nothing proved depends on it | ✅ allowed, listed (❌ with `--strict`) |
 
-Nothing is ever skipped in silence: if BloodProof can't check something, it refuses it.
+Nothing is skipped in silence: every definition gets a verdict, and every report lists the unclaimed ones.
+
+<a id="what-gets-proved"></a>
+
+### What gets proved
+
+BloodProof proves **claims**, and refuses what it can't check only when a claim rests on it. A definition is claimed when:
+
+1. **BloodProof can model it.** Every trap in it and every contract it declares becomes an obligation, declared or not.
+2. **It declares a contract:** `requires`, `ensures`, `assert`, a `type ... where` predicate, or a `/// proof:` annotation.
+3. **It calls a function that has a `requires`.** It owes that function's call sites, even when its own body is I/O.
+4. **A claimed definition calls it.** The caller's proof rests on it, so it must hold up too.
+
+Everything else (the I/O shell, string handling, the parts of Blood outside the subset) is `UNCLAIMED`. Nothing proved depends on it, so it needs no `trusted` annotation. Each verdict names its reason (`claimed_because` in `--json`). In unmodelled code, rule 3 matches names, so it can claim too much but never too little.
+
+On BloodProof's own source, the default mode proves the 6 definitions it can model and lists 345 as unclaimed. `--strict` refuses those 345, and each would need a `trusted` annotation.
+
+`--json` also gives each verdict in [`pkg/verify`](https://github.com/anomalyco/blood/tree/main/pkg/verify)'s `Proof` vocabulary, for agents that already speak it:
+
+| Verdict | `verify` |
+|---|---|
+| `PROVED` | `Proved` |
+| `REFUTED`, and the replay hits a real trap | `Violated` |
+| any other refusal (including a refutation that does not replay) | `Unknown` |
+| `TRUSTED`, `UNCLAIMED` | `null`: an assumption or a non-claim is not evidence |
 
 ---
 
@@ -233,6 +268,7 @@ A passing proof isn't the whole story. If someone weakens an `ensures` to `true`
 
 - **Proved functions** are pinned by their **contract**. You can refactor their bodies freely, as long as the proof still passes.
 - **Trusted functions** are pinned by their **entire source**. Any edit has to be reviewed again.
+- **Unclaimed definitions** are recorded too. Deleting a certified contract (and its `trusted` note) makes a definition unclaimed, which `prove` accepts. `check` refuses it, because that claim was withdrawn without review.
 - **New, removed or changed** definitions fail the check until someone re-certifies them.
 
 Certificates are signed with **ML-DSA-65** (FIPS 204), the NIST post-quantum signature standard, so nobody can quietly regenerate one:
@@ -274,7 +310,7 @@ A passing CI run can mean several things. BloodProof keeps each in its own layer
 | 🔬 **Model against compiler** | a toolchain and its flags: does compiled code do what the model says? | when the toolchain changes | a standalone differential record |
 | 🧾 **Receipt** | one run: binds the others by digest | every run | `--receipt run.json` |
 
-Underneath them all is the **verifier identity**: the BloodProof version, the executable's digest, Z3, OpenSSL and the **model revision** (`blood-0.0.30/1`). A test pins the revision to the model's source code, so the recorded revision names exactly one model.
+Underneath them all is the **verifier identity**: the BloodProof version, the executable's digest, Z3, OpenSSL and the **model revision** (`blood-0.0.30/2`). A test pins the revision to the model's source code, so the recorded revision names exactly one model.
 
 A receipt's claims are its records' own claims, and it cannot be issued from a record that didn't pass:
 
@@ -350,7 +386,7 @@ jobs:
 | Example | What you'll see |
 |---|---|
 | [`ledger.blood`](examples/ledger.blood) | A payments ledger where **every** function is proved: fees round up, balances never go negative, money is conserved. Comes with a signed certificate. |
-| [`requires_gap.blood`](examples/requires_gap.blood) | The runtime-only contract gap: `risky` refused, the checked version proved, and a function that is safe but refused because its callee's contract is too weak. |
+| [`requires_gap.blood`](examples/requires_gap.blood) | The runtime-only contract gap: `risky` refused, the checked version proved, a function that is safe but refused because its callee's contract is too weak, and an I/O shell that is unclaimed. |
 | [`traps.blood`](examples/traps.blood) | Overflow, silent `i64 → u64` wrap, division by zero, `MIN / -1`: each bug refuted next to its proved fix. |
 | [`termination.blood`](examples/termination.blood) | Recursion that provably ends (including mutual recursion), and two kinds that don't. |
 
@@ -360,7 +396,7 @@ All four are real Blood. `scripts/blood-check.sh` runs them through the actual B
 
 ## 🧩 What BloodProof understands (so far)
 
-| ✅ Supported | ❌ Not yet (refused, or mark `trusted`) |
+| ✅ Supported | ❌ Not yet (unclaimed; refused when claimed, unless marked `trusted`) |
 |---|---|
 | `u8`...`u64`, `i8`...`i64`, `bool` | structs, enums, strings, vectors |
 | `let`, reassignment, `+=` and friends | loops (use recursion + `decreases`) |
@@ -384,6 +420,8 @@ Be clear-eyed about where a "proved" verdict comes from:
 - **The Blood compiler that builds BloodProof itself.** BloodProof is written in Blood, so a compiler bug could affect the verifier too.
 - **Everything marked `trusted`.** It is listed in every report.
 
+It proves **nothing about unclaimed code**, which is also listed in every report. No proof depends on it, because anything a claimed definition calls is claimed too.
+
 The test suite gives evidence, not proof, that BloodProof itself is sound. It runs every proved function on thousands of edge-case inputs and requires that none of them fails. That is another reason to treat this as an experiment.
 
 ---
@@ -405,13 +443,13 @@ Probably a weak callee contract. BloodProof reasons through contracts, not bodie
 <details>
 <summary><b>It says UNSUPPORTED. What now?</b></summary>
 
-The function uses something BloodProof can't model yet (see the table above). Either rewrite that part inside the subset (for example, a loop as recursion with `decreases`), or mark it `/// proof: trusted <reason>` so a human takes responsibility for it.
+The function uses something BloodProof can't model yet (see the table above), and something claims it. The reason says what: *"it declares a contract"*, *"it mentions `ns.f`, which has a requires"*, or *"`ns.g` calls it"*. Either rewrite that part inside the subset (for example, a loop as recursion with `decreases`), or mark it `/// proof: trusted <reason>` so a human takes responsibility for it. Don't delete the contract to make it go away: a certificate check catches that as a withdrawn claim.
 </details>
 
 <details>
 <summary><b>How is this related to Rattle?</b></summary>
 
-Rattle is Anthropic's verified language: no definition builds unless its contract is proved, down to an x86 model. BloodProof borrows that rule and applies it to Blood's existing `requires`/`ensures` contracts, using Z3. It stops at the source code. It is an independent experiment, not part of Rattle.
+Rattle is Anthropic's verified language: no definition builds unless its contract is proved, down to an x86 model. BloodProof applies that rule to Blood's existing `requires`/`ensures` contracts, using Z3, for every claim; `--strict` applies it to every definition. It stops at the source code. It is an independent experiment, not part of Rattle.
 </details>
 
 <details>
@@ -432,6 +470,7 @@ src/              the model: lexer, parser, vcgen (+ smt), interpreter; report
                   cli: orchestration only
 src/*_tests.blood verdicts, one test per rule, model pin, certificates, signing,
                   receipts, soundness checks, differential (with an injected miscompile)
+skills/           bloodproof/SKILL.md: how a coding agent should use BloodProof
 examples/         four example programs + a signed certificate and its public key
 fixtures/         boundaries.blood: the compiled differential fixture
 scripts/          install-blood.sh (pinned Blood toolchain), blood-check.sh (examples on the real compiler)

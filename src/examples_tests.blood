@@ -16,7 +16,7 @@ pub fn prove_files_for_test(files: [str]) -> Proved needs { std.sys.Process, std
         modules.push(m)
     }
     let p = Program.new(modules)
-    let results = verify(p, 20000u64) catch { ToolError { message } => {
+    let results = verify(p, 20000u64, false) catch { ToolError { message } => {
         std.test.fail_msg("verify failed: $message")
         Vec.new()
     } }
@@ -25,9 +25,14 @@ pub fn prove_files_for_test(files: [str]) -> Proved needs { std.sys.Process, std
 
 /// Parse and verify one source text.
 pub fn prove_text(src: str) -> Proved needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+    prove_text_with(src, false)
+}
+
+/// Parse and verify one source text, with every definition claimed under `strict`.
+pub fn prove_text_with(src: str, strict: bool) -> Proved needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
     let m = parse_source("test.blood", src) catch { _ => Module { file: "test.blood", defs: Vec.new() } }
     let p = Program.new([m])
-    let results = verify(p, 20000u64) catch { ToolError { message } => {
+    let results = verify(p, 20000u64, strict) catch { ToolError { message } => {
         std.test.fail_msg("verify failed: $message")
         Vec.new()
     } }
@@ -37,7 +42,7 @@ pub fn prove_text(src: str) -> Proved needs { std.sys.Process, std.sys.Fs, std.s
 pub fn Proved.result(pr: Proved, qualname: str) -> DefResult needs { std.test.Asserts } {
     for r in pr.results { if pr.p.defs[r.di].qualname == qualname { return r.clone() } }
     std.test.fail_msg("no definition $qualname")
-    DefResult { di: 0u64, verdict: "missing", obligations: Vec.new(), reason: "", callees: Vec.new() }
+    DefResult { di: 0u64, verdict: "missing", obligations: Vec.new(), reason: "", callees: Vec.new(), claimed: "" }
 }
 
 pub fn Proved.verdict(pr: Proved, qualname: str) -> str needs { std.test.Asserts } { pr.result(qualname).verdict }
@@ -69,7 +74,7 @@ test "requires_gap: the call Blood accepts is refused" {
         expect_verdicts("examples/requires_gap.blood", [
             ("gap.half", "proved"), ("gap.zero", "proved"), ("gap.risky", "refuted"),
             ("gap.safe_half", "proved"), ("gap.one", "proved"), ("gap.halve_one", "refuted"),
-            ("gap.main", "trusted"),
+            ("gap.main", "unclaimed"),
         ])
     }
 }

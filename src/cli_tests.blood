@@ -114,6 +114,32 @@ test "an edited trusted definition must be reviewed again" {
     }
 }
 
+test "deleting a certified contract is caught as a withdrawn claim" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-withdrawn")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = std.path.join(dir, "words.blood")
+        write(src, "namespace words\n\n/// proof: trusted checked by hand\nfn count(xs: str) -> u64 requires xs.len() > 0 { xs.len() }\n\nfn idle(xs: str) -> u64 { xs.len() }\n\nfn one() -> u64 { 1u64 }\n")
+        let cert = std.path.join(dir, "cert.json")
+        let made = cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"])
+        assert made.code == 0
+        assert made.out.contains("1 proved, 1 trusted, 1 unclaimed, 0 refused.")
+        assert made.out.contains("Unclaimed (no contract, nothing proved depends on them): words.idle")
+        let ok = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert ok.code == 0
+        assert ok.out.contains("unclaimed, as certified")
+        assert ok.out.contains("Every claim has its proof, and the certificate matches.")
+        // Drop the annotation and the contract: nothing claims `count` any more.
+        replace_in(src, "/// proof: trusted checked by hand\n", "")
+        replace_in(src, " requires xs.len() > 0", "")
+        assert cli(["prove", src.clone(), "--no-replay"]).code == 0
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 1
+        assert r.out.contains("unclaimed now, but certified as trusted: its claim was withdrawn")
+    }
+}
+
 test "--strict forbids trusted definitions" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("bp-strict")?

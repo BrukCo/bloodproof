@@ -31,7 +31,8 @@ fn one() -> u64 { 1u64 }
 /// its body. Add `ensures { r => r == 1 }` to `one` and this is proved.
 fn halve_one() -> u64 { half(one()) }
 
-/// proof: trusted I/O shell: prints safe_half, then calls risky to show the runtime trap
+// I/O shell: prints safe_half, then calls risky to show the runtime trap. It
+// makes no claim and calls nothing with a `requires`, so it is UNCLAIMED.
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out("safe_half(5)=")?
