@@ -1,0 +1,142 @@
+// Every example, every definition, the verdict we expect.
+namespace bloodproof
+
+pub struct Proved {
+    p: Program
+    results: Vec<DefResult>
+}
+
+/// Parse and verify files (paths relative to the package root).
+pub fn prove_files_for_test(files: [str]) -> Proved needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+    let modules: Vec<Module> = Vec.new()
+    for f in files {
+        let text = std.sys.Fs.read_text(f) catch { _ => "" }
+        assert !text.is_empty()
+        let m = parse_source(f, text) catch { _ => Module { file: f.clone(), defs: Vec.new() } }
+        modules.push(m)
+    }
+    let p = Program.new(modules)
+    let results = verify(p, 20000u64) catch { ToolError { message } => {
+        std.test.fail_msg("verify failed: $message")
+        Vec.new()
+    } }
+    Proved { p, results }
+}
+
+/// Parse and verify one source text.
+pub fn prove_text(src: str) -> Proved needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+    let m = parse_source("test.blood", src) catch { _ => Module { file: "test.blood", defs: Vec.new() } }
+    let p = Program.new([m])
+    let results = verify(p, 20000u64) catch { ToolError { message } => {
+        std.test.fail_msg("verify failed: $message")
+        Vec.new()
+    } }
+    Proved { p, results }
+}
+
+pub fn Proved.result(pr: Proved, qualname: str) -> DefResult needs { std.test.Asserts } {
+    for r in pr.results { if pr.p.defs[r.di].qualname == qualname { return r.clone() } }
+    std.test.fail_msg("no definition $qualname")
+    DefResult { di: 0u64, verdict: "missing", obligations: Vec.new(), reason: "", callees: Vec.new() }
+}
+
+pub fn Proved.verdict(pr: Proved, qualname: str) -> str needs { std.test.Asserts } { pr.result(qualname).verdict }
+
+pub fn Proved.names(pr: Proved) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for r in pr.results { out.push(pr.p.defs[r.di].qualname.clone()) }
+    out
+}
+
+fn expect_verdicts(file: str, expected: [(str, str)]) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } {
+    let pr = prove_files_for_test([file.clone()])
+    assert pr.results.len() == expected.len()
+    for e in expected { std.test.assert_eq("${e.0}", pr.verdict(e.0), e.1.clone()) }
+}
+
+test "ledger: every definition proved, main trusted" {
+    provide { std.sys.Host } {
+        expect_verdicts("examples/ledger.blood", [
+            ("ledger.fee", "proved"), ("ledger.charge", "proved"), ("ledger.debit", "proved"),
+            ("ledger.credit", "proved"), ("ledger.conserved", "proved"), ("ledger.try_debit", "proved"),
+            ("ledger.main", "trusted"),
+        ])
+    }
+}
+
+test "requires_gap: the call Blood accepts is refused" {
+    provide { std.sys.Host } {
+        expect_verdicts("examples/requires_gap.blood", [
+            ("gap.half", "proved"), ("gap.zero", "proved"), ("gap.risky", "refuted"),
+            ("gap.safe_half", "proved"), ("gap.one", "proved"), ("gap.halve_one", "refuted"),
+            ("gap.main", "trusted"),
+        ])
+    }
+}
+
+test "traps: each trap refused, each checked variant proved" {
+    provide { std.sys.Host } {
+        expect_verdicts("examples/traps.blood", [
+            ("traps.next", "refuted"), ("traps.next_checked", "proved"), ("traps.length", "refuted"),
+            ("traps.length_clamped", "proved"), ("traps.average", "refuted"), ("traps.average_checked", "proved"),
+            ("traps.ratio", "refuted"), ("traps.ratio_checked", "proved"), ("traps.mix", "proved"),
+            ("traps.main", "trusted"),
+        ])
+    }
+}
+
+test "termination: recursion must end" {
+    provide { std.sys.Host } {
+        expect_verdicts("examples/termination.blood", [
+            ("term.countdown", "proved"), ("term.sum_to", "proved"), ("term.spin", "unproved"),
+            ("term.stuck", "refuted"), ("term.is_even", "proved"), ("term.is_odd", "proved"),
+            ("term.main", "trusted"),
+        ])
+    }
+}
+
+fn first_replay(pr: Proved, qualname: str) -> str needs { std.test.Asserts } {
+    let r = pr.result(qualname)
+    for ob in r.obligations {
+        if ob.status == "refuted" && !ob.missing { return replay(pr.p, r, ob) }
+    }
+    ""
+}
+
+test "refutations replay on the interpreter" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, str)> = [
+            ("examples/requires_gap.blood", "gap.risky", "requires_violation"),
+            ("examples/traps.blood", "traps.next", "integer_overflow"),
+            ("examples/traps.blood", "traps.length", "silent wrap"),
+            ("examples/traps.blood", "traps.average", "division_by_zero"),
+            ("examples/traps.blood", "traps.ratio", "integer_overflow"),
+            ("examples/termination.blood", "term.stuck", "stack_exhaustion"),
+        ]
+        for c in cases {
+            let pr = prove_files_for_test([c.0.clone()])
+            let msg = first_replay(pr, c.1)
+            assert msg.starts_with("confirmed")
+            assert msg.contains(c.2)
+        }
+    }
+}
+
+test "a weak callee contract is explained, not blamed on the caller" {
+    provide { std.sys.Host } {
+        let pr = prove_files_for_test(["examples/requires_gap.blood"])
+        let msg = first_replay(pr, "gap.halve_one")
+        assert msg.starts_with("not reproduced")
+        assert msg.contains("Strengthen")
+    }
+}
+
+test "every example is covered" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = Vec.new()
+        let entries = std.sys.Fs.list("examples") catch { _ => Vec.new() }
+        for e in entries { if e.name.ends_with(".blood") { names.push(e.name.clone()) } }
+        names.sort()
+        std.test.assert_eq("examples", std.text.join(names, ","), "ledger.blood,requires_gap.blood,termination.blood,traps.blood")
+    }
+}

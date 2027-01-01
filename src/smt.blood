@@ -1,0 +1,265 @@
+// SMT-LIB 2 terms, the Z3 process, and its answers.
+//
+// Terms are SMT-LIB text. Integers are mathematical integers (`Int`), which
+// is exact for trapping arithmetic: if nothing overflows, the machine result
+// equals the mathematical one. Every user name is a quoted symbol (`|v:x|`),
+// so no Blood identifier can collide with an SMT-LIB keyword.
+//
+// Z3 runs as a separate process (`z3 -smt2 FILE`), found on PATH or through
+// BLOODPROOF_Z3. BloodProof never links it.
+namespace bloodproof
+
+/// A concrete value: from a solver model, or from the interpreter.
+pub enum IVal {
+    Int { v: std.bigint.BigInt }
+    Bool { v: bool }
+    Unit
+}
+
+pub fn IVal.show(x: IVal) -> str {
+    match x {
+        .Int { v } => "$v",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Unit => "()",
+    }
+}
+
+pub struct ToolError {
+    message: str
+}
+
+// ---- terms --------------------------------------------------------------------
+
+pub fn smt_int(v: std.bigint.BigInt) -> str {
+    if v.is_neg() { "(- ${v.abs()})" } else { "$v" }
+}
+
+pub fn smt_int_text(t: str) -> str {
+    if t.starts_with("-") { "(- ${t[1..t.len()]})" } else { t.clone() }
+}
+
+pub fn sort_of(ty: str) -> str { if ty == "bool" { "Bool" } else { "Int" } }
+
+pub fn mk_not(a: str) -> str {
+    if a == "true" { "false" } else if a == "false" { "true" } else { "(not $a)" }
+}
+
+pub fn mk_and(a: str, b: str) -> str {
+    if a == "false" || b == "false" { "false" } else if a == "true" { b.clone() } else if b == "true" || a == b { a.clone() } else { "(and $a $b)" }
+}
+
+pub fn mk_or(a: str, b: str) -> str {
+    if a == "true" || b == "true" { "true" } else if a == "false" { b.clone() } else if b == "false" || a == b { a.clone() } else { "(or $a $b)" }
+}
+
+pub fn mk_ite(c: str, a: str, b: str) -> str {
+    if a == b { a.clone() } else if c == "true" { a.clone() } else if c == "false" { b.clone() } else if a == "true" && b == "false" { c.clone() } else if a == "false" && b == "true" { mk_not(c) } else { "(ite $c $a $b)" }
+}
+
+pub fn mk_implies(a: str, b: str) -> str {
+    if a == "true" { b.clone() } else if a == "false" || b == "true" { "true" } else { "(=> $a $b)" }
+}
+
+pub fn in_range(v: str, ty: str) -> str {
+    "(and (<= ${smt_int_text(lo_text(ty))} $v) (<= $v ${hi_text(ty)}))"
+}
+
+/// Blood's conversions and `@overflow(wrap)` arithmetic: two's complement modulo 2^bits.
+pub fn wrap_term(v: str, ty: str) -> str {
+    let n = bits(ty)
+    if is_signed(ty) {
+        "(- (mod (+ $v ${pow2_text(n - 1)}) ${pow2_text(n)}) ${pow2_text(n - 1)})"
+    } else {
+        "(mod $v ${pow2_text(n)})"
+    }
+}
+
+// ---- s-expressions --------------------------------------------------------------
+
+pub enum Sexp {
+    Atom { text: str }
+    List { items: Vec<Sexp> }
+}
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 }
+
+/// Read every s-expression in `text` (Z3's output), skipping what is not one.
+pub fn parse_sexps(text: str) -> Vec<Sexp> {
+    let stack: Vec<Vec<Sexp>> = [Vec.new()]
+    let n = text.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        let b = text.byte(i)
+        if is_space(b) {
+            i = i + 1
+        } else if b == 40u8 {
+            stack.push(Vec.new())
+            i = i + 1
+        } else if b == 41u8 {
+            if stack.len() > 1 {
+                let items = stack.pop() catch { _ => Vec.new() }
+                let top = stack.len() - 1
+                stack[top].push(Sexp.List { items })
+            }
+            i = i + 1
+        } else {
+            let j = if b == 124u8 {
+                loop (j: u64 = i + 1) {
+                    if j >= n { break n }
+                    if text.byte(j) == 124u8 { break j + 1 }
+                    continue(j + 1)
+                }
+            } else if b == 34u8 {
+                loop (j: u64 = i + 1) {
+                    if j >= n { break n }
+                    if text.byte(j) == 34u8 {
+                        if j + 1 < n && text.byte(j + 1) == 34u8 { continue(j + 2) }
+                        break j + 1
+                    }
+                    continue(j + 1)
+                }
+            } else {
+                loop (j: u64 = i) {
+                    if j >= n { break n }
+                    let c = text.byte(j)
+                    if is_space(c) || c == 40u8 || c == 41u8 { break j }
+                    continue(j + 1)
+                }
+            }
+            let top = stack.len() - 1
+            stack[top].push(Sexp.Atom { text: text[i..j].clone() })
+            i = j
+        }
+    }
+    stack[0].clone()
+}
+
+pub fn Sexp.atom(s: Sexp) -> str {
+    if s is .Atom { text } { text.clone() } else { "" }
+}
+
+pub fn Sexp.render(s: Sexp) -> str {
+    match s {
+        .Atom { text } => text.clone(),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for x in items { parts.push(x.render()) }
+            "(${std.text.join(parts, " ")})"
+        }
+    }
+}
+
+/// A model value: `5`, `(- 5)`, `true`, `false`.
+pub fn model_value(s: Sexp) -> IVal {
+    match s {
+        .Atom { text } => {
+            if text == "true" { IVal.Bool { v: true } } else if text == "false" { IVal.Bool { v: false } } else {
+                IVal.Int { v: big(text) }
+            }
+        }
+        .List { items } => {
+            if items.len() == 2 && items[0].atom() == "-" {
+                IVal.Int { v: big(items[1].atom()).neg() }
+            } else {
+                IVal.Unit
+            }
+        }
+    }
+}
+
+// ---- scratch files ------------------------------------------------------------
+
+/// A private directory (mode 0700) for the files handed to Z3 and OpenSSL.
+pub struct Scratch {
+    dir: str
+    n: u64
+}
+
+pub fn Scratch.open() -> Scratch needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let base = std.sys.temp_dir()
+    let stamp = std.time.wall_ns()
+    let dir = loop (k: u64 = 0) {
+        let d = std.path.join(base, "bloodproof-$stamp-$k")
+        let made = try { std.sys.Fs.create_dir_mode(d, 448u32)? } catch {
+            std.sys.IoError { .. } => {
+                if k > 64 { fail ToolError { message: "cannot create a scratch directory in $base" } }
+                continue(k + 1)
+            }
+        }
+        break d
+    }
+    Scratch { dir, n: 0u64 }
+}
+
+pub fn Scratch.file(mut s: Scratch, ext: str) -> str {
+    s.n = s.n + 1
+    std.path.join(s.dir, "f${s.n}.$ext")
+}
+
+pub fn Scratch.close(s: Scratch) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(s.dir) catch { _ => () }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { ToolError } {
+    std.sys.write_text(path, text) catch { _ => fail ToolError { message: "cannot write $path" } }
+}
+
+// ---- running tools ------------------------------------------------------------
+
+pub struct ToolRun {
+    code: u8
+    stdout: str
+    stderr: str
+}
+
+priv fn exit_code(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { .. } => 128u8,
+        .Unknown => 255u8,
+    }
+}
+
+/// Run a program to completion, capturing its output; a non-zero exit is an answer, not a failure.
+/// The child sees the environment of the `std.sys.Env` service, so tests can layer variables over it.
+pub fn run_tool(program: str, args: [str], hint: str) -> ToolRun needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let env: Vec<str> = Vec.new()
+    for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
+    cmd.env = .Some(env)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        ToolRun { code: exit_code(out.status), stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => ToolRun { code: exit_code(output.status), stdout: output.stdout, stderr: output.stderr },
+        std.sys.IoError { .. } => fail ToolError { message: "cannot run `$program`: $hint" },
+    }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? fallback.clone()
+}
+
+pub fn z3_program() -> str needs { std.sys.Env } { env_or("BLOODPROOF_Z3", "z3") }
+
+priv fn z3_hint() -> str { "install Z3 (https://github.com/Z3Prover/z3) or set BLOODPROOF_Z3 to its path" }
+
+/// `z3 5.5.0`, for certificates and `--version`.
+pub fn solver_version() -> str needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    let z3 = z3_program()
+    let r = run_tool(z3, ["--version"], z3_hint())?
+    // "Z3 version 5.5.0 - 64 bit"
+    let words = r.stdout.trim().split(" ")
+    if words.len() >= 3 && words[1] == "version" { "z3 ${words[2]}" } else { "z3 (unknown version)" }
+}
+
+/// Run one SMT-LIB script through Z3 and return what it printed.
+pub fn run_z3(mut scratch: Scratch, script: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let path = scratch.file("smt2")
+    write_file(path, script)?
+    let r = run_tool(z3_program(), ["-smt2", path.clone()], z3_hint())?
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+    r.stdout
+}

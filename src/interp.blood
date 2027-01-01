@@ -1,0 +1,273 @@
+// A concrete interpreter for the provable subset, with Blood's runtime
+// semantics: trapping arithmetic, truncating division, silently wrapping
+// conversions, and runtime checks of `requires`, `ensures` and `assert`.
+//
+// BloodProof uses it as an oracle: every refuted obligation is replayed on
+// its counterexample to show the failure is real, and the tests run proved
+// functions on random inputs to check that the prover is not unsound.
+namespace bloodproof
+
+pub enum Stop {
+    Trap { kind: str, where_: str, detail: str }
+    Ret { value: IVal }
+}
+
+pub fn trap_text(kind: str, where_: str, detail: str) -> str {
+    if detail.is_empty() { "$kind in $where_" } else { "$kind in $where_: $detail" }
+}
+
+pub struct Event {
+    kind: str
+    where_: str
+    detail: str
+}
+
+pub struct Slot {
+    val: IVal
+    ty: str
+}
+
+pub struct Interpreter {
+    max_steps: u64
+    max_depth: u64
+    steps: u64
+    depth: u64
+    events: Vec<Event>
+}
+
+pub fn Interpreter.new(max_depth: u64) -> Interpreter {
+    Interpreter { max_steps: 2000000u64, max_depth, steps: 0u64, depth: 0u64, events: Vec.new() }
+}
+
+priv fn trap(kind: str, where_: str, detail: str) -> Stop {
+    Stop.Trap { kind: kind.clone(), where_: where_.clone(), detail: detail.clone() }
+}
+
+priv fn as_int(x: IVal) -> std.bigint.BigInt {
+    if x is .Int { v } { v.clone() } else { std.bigint.BigInt.zero() }
+}
+
+priv fn as_bool(x: IVal) -> bool {
+    if x is .Bool { v } { v } else { false }
+}
+
+priv fn pow2(n: u64) -> std.bigint.BigInt { big(pow2_text(n)) }
+
+/// Two's complement reduction to `ty`.
+pub fn wrap_value(v: std.bigint.BigInt, ty: str) -> std.bigint.BigInt {
+    let n = bits(ty)
+    let m = pow2(n)
+    let (_, r) = v.div_rem(m) catch { _ => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()) }
+    let pos = if r.is_neg() { r.add(m) } else { r }
+    if is_signed(ty) && pos >= pow2(n - 1) { pos.sub(m) } else { pos }
+}
+
+pub fn Interpreter.run(mut it: Interpreter, p: Program, di: u64, args: [IVal]) -> IVal fails { Stop } {
+    it.steps = 0
+    it.depth = 0
+    it.events = Vec.new()
+    it.invoke(p, di, args)?
+}
+
+priv fn Interpreter.invoke(mut it: Interpreter, p: Program, di: u64, args: [IVal]) -> IVal fails { Stop } {
+    let d = p.defs[di]
+    let .Some(body) = d.body else { fail trap("unmodelled_call", d.qualname, "its body is outside the subset") }
+    it.depth = it.depth + 1
+    if it.depth > it.max_depth { fail trap("stack_exhaustion", d.qualname, "recursion deeper than ${it.max_depth}") }
+    let scope: Map<str, Slot> = Map.new()
+    for k in 0..d.params.len() {
+        scope.insert(d.params[k].name.clone(), Slot { val: args[k].clone(), ty: d.params[k].ty.clone() })
+    }
+    if d.pre is .Some(c) {
+        let env: Vec<Map<str, Slot>> = [scope.clone()]
+        if !as_bool(it.eval(p, d, c.expr, mut env, "")?) { fail trap("requires_violation", d.qualname, c.text) }
+    }
+    let env: Vec<Map<str, Slot>> = [scope.clone()]
+    let result = try { it.block(p, d, body, mut env)? } catch {
+        Stop.Ret { value } => value,
+        _ => ?,
+    }
+    if d.post is .Some(e) {
+        let inner: Map<str, Slot> = Map.new()
+        inner.insert(e.binder.clone(), Slot { val: result.clone(), ty: d.ret.clone() })
+        let env2: Vec<Map<str, Slot>> = [scope.clone(), inner]
+        if !as_bool(it.eval(p, d, e.contract.expr, mut env2, "")?) { fail trap("ensures_violation", d.qualname, e.contract.text) }
+    }
+    it.depth = it.depth - 1
+    result.clone()
+}
+
+priv fn Interpreter.block(mut it: Interpreter, p: Program, d: Def, b: Block, mut env: Vec<Map<str, Slot>>) -> IVal fails { Stop } {
+    env.push(Map.new())
+    for s in b.stmts { it.stmt(p, d, s, mut env)? }
+    let value = if b.tail is .Some(t) { it.eval(p, d, t, mut env, "")? } else { IVal.Unit }
+    let _ = env.pop() catch { _ => Map.new<str, Slot>() }
+    value
+}
+
+priv fn lookup_slot(env: [Map<str, Slot>], name: str) -> Option<Slot> {
+    let n = env.len()
+    for k in 0..n {
+        if env[n - 1 - k].lookup(name) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn Interpreter.stmt(mut it: Interpreter, p: Program, d: Def, s: Stmt, mut env: Vec<Map<str, Slot>>) fails { Stop } {
+    it.steps = it.steps + 1
+    if it.steps > it.max_steps { fail trap("step_budget_exceeded", d.qualname, "") }
+    match s {
+        .Let { name, ty, value, .. } => {
+            let t = if ty.is_empty() { it.type_of(p, d, value, env, "") } else { ty.clone() }
+            let x = it.eval(p, d, value, mut env, t)?
+            let last = env.len() - 1
+            env[last].insert(name.clone(), Slot { val: x, ty: t })
+        }
+        .Assign { name, value, .. } => {
+            let n = env.len()
+            for k in 0..n {
+                let i = n - 1 - k
+                if env[i].lookup(name) is .Some(old) {
+                    let x = it.eval(p, d, value, mut env, old.ty)?
+                    env[i].insert(name.clone(), Slot { val: x, ty: old.ty.clone() })
+                    return
+                }
+            }
+        }
+        .Assert { line, cond, .. } => {
+            if !as_bool(it.eval(p, d, cond, mut env, "")?) { fail trap("assertion_failed", d.qualname, "line $line") }
+        }
+        .Return { value, .. } => {
+            let x = if value is .Some(e) { it.eval(p, d, e, mut env, d.ret)? } else { IVal.Unit }
+            fail Stop.Ret { value: x }
+        }
+        .ExprStmt { expr, .. } => { let _ = it.eval(p, d, expr, mut env, "")? }
+    }
+}
+
+/// The static type of an expression (the verifier already checked it).
+priv fn Interpreter.type_of(it: Interpreter, p: Program, d: Def, e: Expr, env: [Map<str, Slot>], expected: str) -> str {
+    match e {
+        .IntLit { suffix, .. } => if !suffix.is_empty() { suffix.clone() } else if !expected.is_empty() { expected.clone() } else { "i64" },
+        .BoolLit { .. } => "bool",
+        .Name { path, .. } => {
+            if path.len() == 1 {
+                if lookup_slot(env, path[0]) is .Some(s) { s.ty.clone() } else { "unit" }
+            } else { path[1].clone() }
+        }
+        .Unary { op, operand, .. } => if op == "!" { "bool" } else { it.type_of(p, d, operand, env, expected) },
+        .Binary { op, left, right, .. } => {
+            if op == "&&" || op == "||" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+                "bool"
+            } else if is_untyped(left) {
+                it.type_of(p, d, right, env, expected)
+            } else {
+                it.type_of(p, d, left, env, expected)
+            }
+        }
+        .If { then, else_, .. } => {
+            if then.tail is .Some(t) { return it.type_of(p, d, t, env, expected) }
+            if else_ is .Some(b) {
+                if b.tail is .Some(t) { return it.type_of(p, d, t, env, expected) }
+            }
+            if expected.is_empty() { "unit" } else { expected.clone() }
+        }
+        .Call { path, .. } => {
+            if path.len() == 2 && lookup_slot(env, path[0]).is_some() { return path[1][3..path[1].len()].clone() }
+            if p.resolve(path, d.ns) is .Some(k) { p.defs[k].ret.clone() } else { "unit" }
+        }
+        .Method { name, .. } => name[3..name.len()].clone(),
+    }
+}
+
+priv fn Interpreter.check(it: Interpreter, v: std.bigint.BigInt, ty: str, d: Def, what: str) -> IVal fails { Stop } {
+    if d.wrap { return IVal.Int { v: wrap_value(v, ty) } }
+    if v < lo_of(ty) || v > hi_of(ty) { fail trap("integer_overflow", d.qualname, "$what = $v does not fit $ty") }
+    IVal.Int { v: v.clone() }
+}
+
+priv fn Interpreter.eval(mut it: Interpreter, p: Program, d: Def, e: Expr, mut env: Vec<Map<str, Slot>>, expected: str) -> IVal fails { Stop } {
+    match e {
+        .IntLit { value, .. } => IVal.Int { v: value.clone() },
+        .BoolLit { value, .. } => IVal.Bool { v: value },
+        .Name { path, .. } => {
+            if path.len() == 1 {
+                if lookup_slot(env, path[0]) is .Some(s) { return s.val }
+                fail trap("unmodelled", d.qualname, "unknown name ${path[0]}")
+            }
+            IVal.Int { v: if path[2] == "MAX" { hi_of(path[1]) } else { lo_of(path[1]) } }
+        }
+        .Unary { op, operand, .. } => {
+            let x = it.eval(p, d, operand, mut env, expected)?
+            if op == "!" { return IVal.Bool { v: !as_bool(x) } }
+            let ty = it.type_of(p, d, operand, env, expected)
+            it.check(as_int(x).neg(), ty, d, "-x")?
+        }
+        .Binary { op, left, right, .. } => it.binary(p, d, op, left, right, mut env, expected)?,
+        .If { cond, then, else_, .. } => {
+            if as_bool(it.eval(p, d, cond, mut env, "")?) { return it.block(p, d, then, mut env)? }
+            if else_ is .Some(b) { return it.block(p, d, b, mut env)? }
+            IVal.Unit
+        }
+        .Call { line, col, path, args } => {
+            if path.len() == 2 && lookup_slot(env, path[0]).is_some() {
+                let recv = Expr.Name { line, col, path: [path[0].clone()] }
+                return it.convert(p, d, recv, path[1], mut env)?
+            }
+            let .Some(ci) = p.resolve(path, d.ns) else { fail trap("unmodelled", d.qualname, "call to ${std.text.join(path.clone(), ".")}") }
+            let vals: Vec<IVal> = Vec.new()
+            for k in 0..args.len() {
+                let pty = p.defs[ci].params[k].ty.clone()
+                vals.push(it.eval(p, d, args[k], mut env, pty)?)
+            }
+            it.invoke(p, ci, vals)?
+        }
+        .Method { receiver, name, .. } => it.convert(p, d, receiver, name, mut env)?,
+    }
+}
+
+priv fn Interpreter.convert(mut it: Interpreter, p: Program, d: Def, recv: Expr, name: str, mut env: Vec<Map<str, Slot>>) -> IVal fails { Stop } {
+    let x = as_int(it.eval(p, d, recv, mut env, "")?)
+    let target = name[3..name.len()].clone()
+    let out = wrap_value(x, target)
+    if out != x { it.events.push(Event { kind: "silent_wrap", where_: d.qualname.clone(), detail: "$x.$name() = $out" }) }
+    IVal.Int { v: out }
+}
+
+priv fn Interpreter.binary(mut it: Interpreter, p: Program, d: Def, op: str, left: Expr, right: Expr, mut env: Vec<Map<str, Slot>>, expected: str) -> IVal fails { Stop } {
+    if op == "&&" {
+        if !as_bool(it.eval(p, d, left, mut env, "")?) { return IVal.Bool { v: false } }
+        return IVal.Bool { v: as_bool(it.eval(p, d, right, mut env, "")?) }
+    }
+    if op == "||" {
+        if as_bool(it.eval(p, d, left, mut env, "")?) { return IVal.Bool { v: true } }
+        return IVal.Bool { v: as_bool(it.eval(p, d, right, mut env, "")?) }
+    }
+    let arith = op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+    let ty = if is_untyped(left) { it.type_of(p, d, right, env, expected) } else { it.type_of(p, d, left, env, if arith { expected } else { "" }) }
+    let av = it.eval(p, d, left, mut env, ty)?
+    let bv = it.eval(p, d, right, mut env, ty)?
+    if op == "==" { return IVal.Bool { v: ival_eq(av, bv) } }
+    if op == "!=" { return IVal.Bool { v: !ival_eq(av, bv) } }
+    let a = as_int(av)
+    let b = as_int(bv)
+    if op == "<" { return IVal.Bool { v: a < b } }
+    if op == "<=" { return IVal.Bool { v: a <= b } }
+    if op == ">" { return IVal.Bool { v: a > b } }
+    if op == ">=" { return IVal.Bool { v: a >= b } }
+    if op == "+" { return it.check(a.add(b), ty, d, "$a + $b")? }
+    if op == "-" { return it.check(a.sub(b), ty, d, "$a - $b")? }
+    if op == "*" { return it.check(a.mul(b), ty, d, "$a * $b")? }
+    if b.is_zero() { fail trap("division_by_zero", d.qualname, "$a $op 0") }
+    if is_signed(ty) && a == lo_of(ty) && b == big("-1") { fail trap("integer_overflow", d.qualname, "$a $op -1") }
+    let (q, r) = a.div_rem(b) catch { _ => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()) }
+    IVal.Int { v: if op == "/" { q } else { r } }
+}
+
+priv fn ival_eq(a: IVal, b: IVal) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        _ => false,
+    }
+}

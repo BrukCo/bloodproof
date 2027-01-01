@@ -1,0 +1,164 @@
+// Replaying counterexamples and printing results.
+namespace bloodproof
+
+priv fn expected_trap(kind: str) -> str {
+    match kind {
+        "overflow" => "integer_overflow",
+        "division_by_zero" => "division_by_zero",
+        "precondition" => "requires_violation",
+        "postcondition" => "ensures_violation",
+        "assertion" => "assertion_failed",
+        "lossless_conversion" => "silent_wrap",
+        _ => "",
+    }
+}
+
+priv fn mark(verdict: str) -> str {
+    match verdict {
+        "proved" => "✓",
+        "trusted" => "!",
+        "unknown" => "?",
+        _ => "✗",
+    }
+}
+
+/// Run the counterexample on the interpreter; say what really happens.
+pub fn replay(p: Program, r: DefResult, ob: Obligation) -> str {
+    let d = p.defs[r.di]
+    if ob.missing || d.body.is_none() { return "" }
+    if ob.inputs.len() != d.params.len() { return "" }
+    let it = Interpreter.new(400u64)
+    let expected = expected_trap(ob.kind)
+    let outcome = try {
+        let _ = it.run(p, r.di, ob.inputs)?
+        ""
+    } catch {
+        Stop.Trap { kind, where_, detail } => {
+            if kind == "requires_violation" && where_ == d.qualname {
+                return "the input breaks `${d.name}`'s own requires, so the contract itself can fail"
+            }
+            if expected.is_empty() || kind == expected { return "confirmed: ${trap_text(kind, where_, detail)}" }
+            return "this input first hits ${trap_text(kind, where_, detail)}"
+        }
+        Stop.Ret { .. } => "",
+    }
+    if expected == "silent_wrap" {
+        for e in it.events {
+            if e.kind == "silent_wrap" { return "confirmed: silent wrap in ${e.where_}: ${e.detail}" }
+        }
+    }
+    if !r.callees.is_empty() {
+        return "not reproduced: the code runs clean on this input, so the failure comes from a callee contract that promises less than its code does. Strengthen that callee's `ensures`"
+    }
+    "not reproduced on the interpreter"
+}
+
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    // Pad by characters, not bytes, so names line up.
+    let n = std.text.char_count(s)
+    if n < width { out.push(std.text.repeat(" ", width - n)) }
+    out
+}
+
+priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+pub fn text_report(p: Program, results: [DefResult], do_replay: bool) -> str {
+    let out = ""
+    let files: Vec<str> = Vec.new()
+    for r in results {
+        let f = p.defs[r.di].file.clone()
+        if !files.contains(f) { files.push(f) }
+    }
+    files.sort()
+    out.push("BloodProof: ${results.len()} definition(s) in ${std.text.join(files, ", ")}\n\n")
+    let width = 10u64
+    if !results.is_empty() {
+        width = 0
+        for r in results { width = std.num.max(width, std.text.char_count(p.defs[r.di].qualname)) }
+    }
+    let proved = 0u64
+    let trusted: Vec<str> = Vec.new()
+    let failed = 0u64
+    for r in results {
+        let d = p.defs[r.di]
+        let n = r.obligations.len()
+        let detail = if r.verdict == "proved" {
+            if d.wrap { "$n obligation(s) proved (@overflow(wrap): arithmetic wraps by design)" } else { "$n obligation(s) proved" }
+        } else if r.verdict == "trusted" {
+            "not proved: ${r.reason}"
+        } else if r.verdict == "unsupported" {
+            r.reason.clone()
+        } else {
+            let bad = 0u64
+            for ob in r.obligations { if ob.status != "proved" { bad = bad + 1 } }
+            let s = "${n - bad} of $n obligation(s) proved"
+            if !r.reason.is_empty() { s.push(" (${r.reason})") }
+            s
+        }
+        out.push("  ${mark(r.verdict)} ${pad(d.qualname, width)}  ${pad(upper(r.verdict), 11u64)} $detail\n")
+        for ob in r.obligations {
+            if ob.status == "proved" { continue }
+            let status = if ob.missing { "unproved" } else { ob.status.clone() }
+            out.push("      $status ${ob.kind}: ${ob.message}  (${d.file}:${ob.line}:${ob.col})\n")
+            if !ob.counterexample.is_empty() {
+                let parts: Vec<str> = Vec.new()
+                for c in ob.counterexample { parts.push("${c.key} = ${c.value}") }
+                out.push("        counterexample: ${std.text.join(parts, ", ")}\n")
+            } else if ob.status == "refuted" && !ob.missing {
+                out.push("        counterexample: holds for every input (no inputs involved)\n")
+            }
+            if do_replay && ob.status == "refuted" {
+                let msg = replay(p, r, ob)
+                if !msg.is_empty() { out.push("        replay: $msg\n") }
+            }
+        }
+        if r.verdict == "trusted" { trusted.push(d.qualname.clone()) } else if r.ok() { proved = proved + 1 } else { failed = failed + 1 }
+    }
+    out.push("\n$proved proved, ${trusted.len()} trusted, $failed refused.")
+    if failed == 0 && trusted.is_empty() { out.push(" Every definition has its proof.") }
+    out.push("\n")
+    if !trusted.is_empty() { out.push("Trusted base: ${std.text.join(trusted, ", ")}\n") }
+    out
+}
+
+pub fn json_report(p: Program, results: [DefResult], do_replay: bool) -> Json {
+    let all_ok = true
+    let defs = jarr()
+    for r in results {
+        if !r.ok() { all_ok = false }
+        let d = p.defs[r.di]
+        let obs = jarr()
+        for ob in r.obligations {
+            let cx = jobj()
+            for c in ob.counterexample { cx.set(c.key, jstr(c.value)) }
+            let inputs = jarr()
+            for x in ob.inputs { inputs.push(jstr(x.show())) }
+            let o = jobj()
+            o.set("kind", jstr(ob.kind))
+            o.set("property", jstr(ob.message))
+            o.set("line", jnum(ob.line))
+            o.set("col", jnum(ob.col))
+            o.set("status", jstr(ob.status))
+            o.set("missing_proof", jbool(ob.missing))
+            o.set("counterexample", cx)
+            o.set("inputs", inputs)
+            o.set("replay", if do_replay && ob.status == "refuted" { jstr(replay(p, r, ob)) } else { Json.Null })
+            obs.push(o)
+        }
+        let e = jobj()
+        e.set("name", jstr(d.qualname))
+        e.set("short_name", jstr(d.name))
+        e.set("file", jstr(d.file))
+        e.set("line", jnum(d.line))
+        e.set("verdict", jstr(r.verdict))
+        e.set("reason", if r.reason.is_empty() { Json.Null } else { jstr(r.reason) })
+        e.set("callees", jstrs(r.callees))
+        e.set("obligations", obs)
+        defs.push(e)
+    }
+    let out = jobj()
+    out.set("ok", jbool(all_ok))
+    out.set("defs", defs)
+    out
+}

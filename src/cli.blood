@@ -1,0 +1,413 @@
+// Command line: prove, certify, check, gate, keygen, verify-cert.
+//
+// Exit status: 0 when every definition has its proof (and the certificate
+// matches), 1 when something is refused, 2 for usage errors or a missing tool.
+namespace bloodproof
+
+pub struct Options {
+    cmd: str
+    files: Vec<str>
+    timeout_ms: u64
+    strict: bool
+    json: bool
+    replay: bool
+    output: str
+    hash: str
+    sign: str
+    cert: str
+    trust: Vec<str>
+    alg: str
+    command: Vec<str>
+}
+
+priv fn usage() -> str {
+    "usage: bloodproof <command> [options]
+
+Every Blood definition carries its proof: verify, certify and gate builds.
+
+commands:
+  prove FILE...        prove every definition; exit 1 if any is refused
+                         --json  --no-replay  --strict  --timeout MS
+  certify FILE...      prove, then write a certificate pinning each contract
+                         -o, --output PATH (bloodproof.cert.json)  --hash sha512|sha3-512
+                         --sign KEY (ML-DSA private key, PEM)  --no-replay  --strict  --timeout MS
+  check FILE...        re-prove and compare with a certificate (CI gate)
+                         --cert PATH  --trust KEY.pub (repeatable)  --strict  --timeout MS
+  gate FILE... -- CMD  run CMD only if `check` passes
+                         same options as check
+  keygen PRIVATE PUBLIC
+                       create an ML-DSA key pair (--alg ML-DSA-44|ML-DSA-65|ML-DSA-87)
+  verify-cert          verify a certificate's signature only
+                         --cert PATH  --trust KEY.pub (repeatable)
+
+  --version            print the version, the solver and OpenSSL
+"
+}
+
+pub struct UsageError {
+    message: str
+}
+
+pub fn parse_args(args: [str]) -> Options fails { UsageError } {
+    let o = Options {
+        cmd: "",
+        files: Vec.new(),
+        timeout_ms: 10000u64,
+        strict: false,
+        json: false,
+        replay: true,
+        output: "bloodproof.cert.json",
+        hash: default_hash(),
+        sign: "",
+        cert: "bloodproof.cert.json",
+        trust: Vec.new(),
+        alg: default_sig_alg(),
+        command: Vec.new(),
+    }
+    let i = 0u64
+    let n = args.len()
+    loop {
+        if i >= n { break }
+        let a = args[i].clone()
+        if a == "--" {
+            for k in i + 1..n { o.command.push(args[k].clone()) }
+            break
+        }
+        let takes_value = a == "--timeout" || a == "-o" || a == "--output" || a == "--hash" || a == "--sign" || a == "--cert" || a == "--trust" || a == "--alg"
+        if takes_value {
+            if i + 1 >= n { fail UsageError { message: "$a needs a value" } }
+            let v = args[i + 1].clone()
+            if a == "--timeout" {
+                o.timeout_ms = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--timeout takes milliseconds, not `$v`" } }
+            } else if a == "-o" || a == "--output" {
+                o.output = v
+            } else if a == "--hash" {
+                if !is_hash(v) { fail UsageError { message: "--hash is sha512 or sha3-512, not `$v`" } }
+                o.hash = v
+            } else if a == "--sign" {
+                o.sign = v
+            } else if a == "--cert" {
+                o.cert = v
+            } else if a == "--trust" {
+                o.trust.push(v)
+            } else {
+                if !sig_algorithms().contains(v) { fail UsageError { message: "--alg is one of ML-DSA-44, ML-DSA-65, ML-DSA-87, not `$v`" } }
+                o.alg = v
+            }
+            i = i + 2
+            continue
+        }
+        if a == "--strict" {
+            o.strict = true
+        } else if a == "--json" {
+            o.json = true
+        } else if a == "--no-replay" {
+            o.replay = false
+        } else if a.starts_with("-") && a != "-" && o.cmd != "" {
+            fail UsageError { message: "unknown option `$a`" }
+        } else if o.cmd.is_empty() {
+            o.cmd = a
+        } else {
+            o.files.push(a)
+        }
+        i = i + 1
+    }
+    o
+}
+
+priv fn load(files: [str], mut out: str) -> Option<Program> needs { std.sys.Fs } {
+    let modules: Vec<Module> = Vec.new()
+    for f in files {
+        let text = std.sys.Fs.read_text(f) catch {
+            _ => {
+                out.push("bloodproof: $f: cannot read the file\n")
+                return .None
+            }
+        }
+        let m = parse_source(f, text) catch {
+            LexError { message, line, col } => {
+                out.push("bloodproof: $f: $message at $line:$col\n")
+                return .None
+            }
+        }
+        modules.push(m)
+    }
+    .Some(Program.new(modules))
+}
+
+priv fn failed(results: [DefResult], strict: bool) -> bool {
+    for r in results { if !r.ok() || (strict && r.verdict == "trusted") { return true } }
+    false
+}
+
+priv struct Run {
+    p: Program
+    results: Vec<DefResult>
+}
+
+priv fn prove_files(o: Options, mut out: str) -> Option<Run> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if o.files.is_empty() {
+        out.push("bloodproof ${o.cmd}: give at least one .blood file\n")
+        return .None
+    }
+    let .Some(p) = load(o.files, mut out) else { return .None }
+    let results = verify(p, o.timeout_ms) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return .None
+        }
+    }
+    .Some(Run { p, results })
+}
+
+priv fn cmd_prove(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(run) = prove_files(o, mut out) else { return 2u8 }
+    let bad = failed(run.results, o.strict)
+    if o.json {
+        out.push(json_report(run.p, run.results, o.replay).pretty())
+        out.push("\n")
+    } else {
+        out.push(text_report(run.p, run.results, o.replay))
+        if bad { out.push("Build refused: not every definition has its proof.\n") }
+    }
+    if bad { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_certify(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(run) = prove_files(o, mut out) else { return 2u8 }
+    out.push(text_report(run.p, run.results, o.replay))
+    if failed(run.results, o.strict) {
+        out.push("Not certified: fix the refused definitions first. ${o.output} was not written.\n")
+        return 1u8
+    }
+    let made = try {
+        let solver = solver_version()?
+        let scratch = Scratch.open()?
+        let result = try {
+            let prints = fingerprints(mut scratch, o.hash, run.p, run.results)?
+            let cert = build_cert(run.p, run.results, prints, solver, o.hash)
+            let signed_by = ""
+            if !o.sign.is_empty() {
+                cert = sign_cert(mut scratch, cert, o.sign)?
+                let sig = cert.get("signature") ?? jobj()
+                signed_by = ", signed ${sig.field_str("alg")} by ${short_id(sig.field_str("key_id"))}"
+            }
+            write_cert(o.output, cert)?
+            signed_by
+        } catch {
+            ToolError { message } => {
+                scratch.close()
+                fail ToolError { message: message.clone() }
+            }
+        }
+        scratch.close()
+        result
+    } catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message. ${o.output} was not written.\n")
+            return 1u8
+        }
+    }
+    out.push("Certified ${run.results.len()} definition(s) into ${o.output} (${o.hash}$made).\n")
+    0u8
+}
+
+/// Verify the signature if trusted keys were given.
+priv fn signature_line(mut scratch: Scratch, cert: Json, trust: [str]) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if trust.is_empty() {
+        if cert.has("signature") { return (true, "signature present, not verified (pass --trust <key.pub> to require it)") }
+        return (true, "unsigned")
+    }
+    let kid = verify_cert(mut scratch, cert, trust) catch {
+        SignatureError { message } => { return (false, "signature rejected: $message") }
+    }
+    let alg = (cert.get("signature") ?? jobj()).field_str("alg")
+    (true, "signature valid: $alg by trusted key ${short_id(kid)}")
+}
+
+priv fn run_check(o: Options, mut out: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cert = load_cert(o.cert) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return false
+        }
+    }
+    let scratch = Scratch.open() catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return false
+        }
+    }
+    let (sig_ok, sig_msg) = signature_line(mut scratch, cert, o.trust)
+    let .Some(run) = prove_files(o, mut out) else {
+        scratch.close()
+        return false
+    }
+    let alg = cert.field_str("hash")
+    let prints = fingerprints(mut scratch, alg, run.p, run.results) catch {
+        ToolError { message } => {
+            scratch.close()
+            out.push("bloodproof: $message\n")
+            return false
+        }
+    }
+    scratch.close()
+    let lines = check_cert(run.p, run.results, prints, cert, !o.strict)
+    let width = 10u64
+    if !lines.is_empty() {
+        width = 0
+        for l in lines { width = std.num.max(width, std.text.char_count(l.qualname)) }
+    }
+    out.push("BloodProof check against ${o.cert} ($alg, certified by ${cert.field_str("tool")})\n")
+    out.push("  ${if sig_ok { "✓" } else { "✗" }} $sig_msg\n\n")
+    let ok = sig_ok
+    for l in lines {
+        out.push("  ${if l.ok { "✓" } else { "✗" }} ${pad(l.qualname, width)}  ${l.message}\n")
+        if !l.ok { ok = false }
+    }
+    out.push("\n")
+    out.push(if ok { "Every definition has its proof, and the certificate matches.\n" } else { "Check failed.\n" })
+    ok
+}
+
+priv fn cmd_check(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if run_check(o, mut out) { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_keygen(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if o.files.len() != 2 {
+        out.push("bloodproof keygen: give the private and the public key paths\n")
+        return 2u8
+    }
+    let kid = try {
+        let scratch = Scratch.open()?
+        let r = try { keygen(mut scratch, o.files[0], o.files[1], o.alg)? } catch {
+            ToolError { message } => {
+                scratch.close()
+                fail ToolError { message: message.clone() }
+            }
+        }
+        scratch.close()
+        r
+    } catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 1u8
+        }
+    }
+    let enc = if has_passphrase() { "encrypted with $${passphrase_env()}" } else { "NOT encrypted (set $${passphrase_env()} to encrypt it)" }
+    out.push("${o.alg} key pair written: ${o.files[0]} (mode 0600, $enc) and ${o.files[1]}\n")
+    out.push("key id $kid\n")
+    out.push("Keep the private key out of version control; commit the public key.\n")
+    0u8
+}
+
+priv fn cmd_verify_cert(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cert = load_cert(o.cert) catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 1u8
+        }
+    }
+    let scratch = Scratch.open() catch {
+        ToolError { message } => {
+            out.push("bloodproof: $message\n")
+            return 1u8
+        }
+    }
+    let (ok, msg) = signature_line(mut scratch, cert, o.trust)
+    scratch.close()
+    out.push("${o.cert}: $msg\n")
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_gate(o: Options, mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if o.command.is_empty() {
+        out.push("bloodproof gate: give the build command after `--`\n")
+        return 2u8
+    }
+    let shown = std.text.join(o.command.clone(), " ")
+    if !run_check(o, mut out) {
+        out.push("Build refused: $shown was not run.\n")
+        return 1u8
+    }
+    out.push("Running: $shown\n")
+    flush(mut out)
+    let cmd = std.sys.command(o.command[0])
+    for k in 1..o.command.len() { cmd.args.push(o.command[k].clone()) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try {
+        let r = std.sys.Process.run(cmd)?
+        exit_status(r.status)
+    } catch {
+        std.sys.Nonzero { output } => exit_status(output.status),
+        std.sys.IoError { .. } => {
+            out.push("bloodproof gate: cannot run `${o.command[0]}`\n")
+            127u8
+        }
+    }
+}
+
+priv fn exit_status(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { .. } => 128u8,
+        .Unknown => 255u8,
+    }
+}
+
+pub fn flush(mut out: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+    out = ""
+}
+
+priv fn version_text() -> str needs { std.sys.Process, std.sys.Env } {
+    let solver = solver_version() catch { ToolError { message } => "solver unavailable: $message" }
+    let ssl = openssl_version() catch { ToolError { message } => "openssl unavailable: $message" }
+    "bloodproof ${tool_version()} ($solver; $ssl)\n"
+}
+
+/// Run one command line; everything it prints goes to `out`.
+pub fn run_cli(args: [str], mut out: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let o = parse_args(args) catch {
+        UsageError { message } => {
+            out.push("bloodproof: $message\n\n${usage()}")
+            return 2u8
+        }
+    }
+    match o.cmd {
+        "prove" => cmd_prove(o, mut out),
+        "certify" => cmd_certify(o, mut out),
+        "check" => cmd_check(o, mut out),
+        "gate" => cmd_gate(o, mut out),
+        "keygen" => cmd_keygen(o, mut out),
+        "verify-cert" => cmd_verify_cert(o, mut out),
+        "--version" => {
+            out.push(version_text())
+            0u8
+        }
+        "--help" | "-h" | "help" => {
+            out.push(usage())
+            0u8
+        }
+        "" => {
+            out.push(usage())
+            2u8
+        }
+        _ => {
+            out.push("bloodproof: unknown command `${o.cmd}`\n\n${usage()}")
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = ""
+        let code = run_cli(args, mut out)
+        flush(mut out)
+        code
+    }
+}

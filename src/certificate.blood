@@ -1,0 +1,224 @@
+// Proof certificates: which definitions were proved, against which contract.
+//
+// A green proof run is not enough on its own. If someone weakens an `ensures`
+// to `true`, the proof still passes, and the program still builds. The
+// certificate pins what a reviewer accepted:
+//
+// * a proved definition is pinned by its contract (signature, `requires`,
+//   `ensures`, `decreases`). Its body may change freely as long as the proof
+//   still passes: that is the point of modular verification. A changed
+//   contract must be re-reviewed and re-certified;
+// * a trusted definition has no proof, so it is pinned by its whole source.
+//   Any edit to it must be reviewed again.
+//
+// Fingerprints use SHA-512 by default (SHA3-512 on request), computed by
+// OpenSSL. The algorithm is recorded in the certificate, so it can change
+// without a format break. Fingerprints prove integrity against accidental
+// drift, not authenticity: anyone who can edit the code can also rewrite the
+// certificate. For authenticity, sign it with ML-DSA (`certify --sign`) and
+// verify with `check --trust`.
+namespace bloodproof
+
+pub fn cert_format() -> str { "bloodproof-certificate/1" }
+
+pub fn tool_version() -> str { "0.1.0" }
+
+pub fn default_hash() -> str { "sha512" }
+
+priv fn canon(tokens: [Token]) -> str {
+    let out = ""
+    for k in 0..tokens.len() {
+        if k > 0 { out.push("\u{1f}") }
+        out.push(kind_name(tokens[k].kind))
+        out.push(":")
+        out.push(tokens[k].text)
+    }
+    out
+}
+
+/// What a fingerprint covers: a tag, a NUL, then each token as `kind:text`, separated by U+001F.
+pub fn preimage(tag: str, tokens: [Token]) -> str {
+    let out = "bloodproof/$tag\0"
+    out.push(canon(tokens))
+    out
+}
+
+pub struct Prints {
+    contract: str
+    source: str
+}
+
+/// Contract and source fingerprints of every result's definition, from one OpenSSL run.
+pub fn fingerprints(mut scratch: Scratch, alg: str, p: Program, results: [DefResult]) -> Vec<Prints> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let inputs: Vec<str> = Vec.new()
+    for r in results {
+        let d = p.defs[r.di]
+        inputs.push(preimage("contract", d.contract_tokens))
+        inputs.push(preimage("source", d.item_tokens))
+    }
+    let hex = digests(mut scratch, alg, inputs)?
+    let out: Vec<Prints> = Vec.new()
+    for k in 0..results.len() {
+        out.push(Prints { contract: "$alg:${hex[2 * k]}", source: "$alg:${hex[2 * k + 1]}" })
+    }
+    out
+}
+
+pub fn build_cert(p: Program, results: [DefResult], prints: [Prints], solver: str, alg: str) -> Json {
+    let names: Vec<str> = Vec.new()
+    let entries: Vec<Json> = Vec.new()
+    for k in 0..results.len() {
+        let r = results[k]
+        let d = p.defs[r.di]
+        let e = jobj()
+        e.set("file", jstr(d.file))
+        e.set("line", jnum(d.line))
+        e.set("verdict", jstr(r.verdict))
+        e.set("contract", jstr(prints[k].contract))
+        e.set("source", jstr(prints[k].source))
+        e.set("callees", jstrs(r.callees))
+        if r.verdict == "trusted" {
+            e.set("trusted_reason", jstr(r.reason))
+        } else {
+            let obs: Vec<Json> = Vec.new()
+            for ob in r.obligations {
+                let o = jobj()
+                o.set("kind", jstr(ob.kind))
+                o.set("line", jnum(ob.line))
+                o.set("status", jstr(ob.status))
+                o.set("property", jstr(ob.message))
+                obs.push(o)
+            }
+            e.set("obligations", Json.Arr { items: obs })
+        }
+        names.push(d.qualname.clone())
+        entries.push(e)
+    }
+    let cert = jobj()
+    cert.set("format", jstr(cert_format()))
+    cert.set("tool", jstr("bloodproof ${tool_version()}"))
+    cert.set("solver", jstr(solver))
+    cert.set("hash", jstr(alg))
+    cert.set("defs", Json.Obj { keys: names, vals: entries })
+    cert
+}
+
+pub fn write_cert(path: str, cert: Json) needs { std.sys.Fs } fails { ToolError } {
+    let text = cert.pretty()
+    text.push("\n")
+    write_file(path, text)?
+}
+
+pub fn load_cert(path: str) -> Json needs { std.sys.Fs } fails { ToolError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ToolError { message: "$path: cannot read the certificate" } }
+    let cert = parse_json(text) catch { _ => fail ToolError { message: "$path: not valid JSON" } }
+    if cert.field_str("format") != cert_format() { fail ToolError { message: "$path: not a ${cert_format()} file" } }
+    if !is_hash(cert.field_str("hash")) { fail ToolError { message: "$path: unknown hash algorithm `${cert.field_str("hash")}`" } }
+    cert
+}
+
+pub struct CheckLine {
+    qualname: str
+    ok: bool
+    message: str
+}
+
+priv fn line(q: str, ok: bool, message: str) -> CheckLine { CheckLine { qualname: q.clone(), ok, message: message.clone() } }
+
+/// Compare a fresh proof run with a certificate.
+pub fn check_cert(p: Program, results: [DefResult], prints: [Prints], cert: Json, allow_trusted: bool) -> Vec<CheckLine> {
+    let entries = cert.get("defs") ?? jobj()
+    let out: Vec<CheckLine> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for k in 0..results.len() {
+        let r = results[k]
+        let q = p.defs[r.di].qualname.clone()
+        seen.push(q.clone())
+        let .Some(entry) = entries.get(q) else {
+            out.push(line(q, false, "no certificate entry: ${r.verdict}, never certified"))
+            continue
+        }
+        let certified = entry.field_str("verdict")
+        if r.verdict == "trusted" {
+            if !allow_trusted {
+                out.push(line(q, false, "trusted, and --strict forbids trusted definitions"))
+            } else if certified != "trusted" {
+                out.push(line(q, false, "now trusted, but certified as $certified"))
+            } else if entry.field_str("source") != prints[k].source {
+                out.push(line(q, false, "trusted, and its source changed since it was reviewed"))
+            } else {
+                out.push(line(q, true, "trusted, source unchanged since review (${r.reason})"))
+            }
+            continue
+        }
+        if r.verdict != "proved" {
+            out.push(line(q, false, "${r.verdict}: the proof no longer goes through"))
+        } else if entry.field_str("contract") != prints[k].contract {
+            out.push(line(q, false, "proved, but its contract changed since it was certified"))
+        } else if entry.field_str("source") != prints[k].source {
+            out.push(line(q, true, "proved; body changed since certified, contract unchanged"))
+        } else {
+            out.push(line(q, true, "proved, contract matches the certificate"))
+        }
+    }
+    for q in entries.keys() {
+        if !seen.contains(q) { out.push(line(q, false, "certified, but the definition no longer exists")) }
+    }
+    out
+}
+
+// ---- signatures -----------------------------------------------------------------------
+
+/// The message a signature covers: the certificate without `signature`, as canonical JSON.
+pub fn signed_message(cert: Json) -> str { cert.without("signature").canonical() }
+
+pub fn short_id(kid: str) -> str { if kid.len() > 23 { "${kid[0..23]}..." } else { kid.clone() } }
+
+/// The certificate with a `signature` field added.
+pub fn sign_cert(mut scratch: Scratch, cert: Json, key_path: str) -> Json needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let key = public_of_private(mut scratch, key_path)?
+    let body = cert.without("signature")
+    let value = sign_bytes(mut scratch, key_path, body.canonical())?
+    let sig = jobj()
+    sig.set("alg", jstr(key.alg))
+    sig.set("context", jstr(sig_context()))
+    sig.set("key_id", jstr(key.key_id))
+    sig.set("value", jstr(std.enc.base64_str(value, std.enc.Base64.Standard)))
+    body.set("signature", sig)
+    body
+}
+
+pub struct SignatureError {
+    message: str
+}
+
+/// Check the certificate's signature against trusted public keys; the key id that verified it.
+pub fn verify_cert(mut scratch: Scratch, cert: Json, trust: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { SignatureError } {
+    let .Some(sig) = cert.get("signature") else { fail SignatureError { message: "the certificate is not signed" } }
+    let alg = sig.field_str("alg")
+    if !sig_algorithms().contains(alg) { fail SignatureError { message: "unsupported signature algorithm `$alg`" } }
+    if sig.field_str("context") != sig_context() { fail SignatureError { message: "unexpected signature context `${sig.field_str("context")}`" } }
+    let kid = sig.field_str("key_id")
+    let keys: Vec<PublicKey> = Vec.new()
+    for path in trust {
+        let k = try { load_public(mut scratch, path)? } catch { ToolError { message } => fail SignatureError { message: message.clone() } }
+        keys.push(k)
+    }
+    let .Some(key) = first_with_id(keys, kid) else {
+        fail SignatureError { message: "signed by ${short_id(kid)}, which is not a trusted key" }
+    }
+    if key.alg != alg { fail SignatureError { message: "the trusted key is ${key.alg}, the signature claims $alg" } }
+    let value = std.enc.base64_decode_vec(std.bytes.of_str(sig.field_str("value")), std.enc.Base64.Standard) catch {
+        _ => fail SignatureError { message: "the signature is not valid base64" }
+    }
+    let ok = try { verify_bytes(mut scratch, key.path, signed_message(cert), value)? } catch {
+        ToolError { message } => fail SignatureError { message: message.clone() }
+    }
+    if !ok { fail SignatureError { message: "the signature does not match the certificate: it was changed after signing" } }
+    key.key_id.clone()
+}
+
+priv fn first_with_id(keys: [PublicKey], kid: str) -> Option<PublicKey> {
+    for k in keys { if k.key_id == kid { return .Some(k.clone()) } }
+    .None
+}

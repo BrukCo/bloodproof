@@ -1,0 +1,236 @@
+// JSON values with two deterministic encodings:
+//
+// * pretty: two-space indentation, members in insertion order (reports and
+//   certificate files);
+// * canonical: members sorted by key (UTF-8 byte order), no whitespace. This
+//   is the exact byte string a certificate signature covers.
+//
+// Strings escape `"`, `\` and control characters (as `\n`, `\t`, ... or
+// `\u00XX`) and keep every other character as UTF-8.
+namespace bloodproof
+
+pub enum Json {
+    Null
+    Bool { v: bool }
+    /// A number, kept as its decimal text.
+    Num { text: str }
+    Str { v: str }
+    Arr { items: Vec<Json> }
+    Obj { keys: Vec<str>, vals: Vec<Json> }
+}
+
+pub fn jstr(s: str) -> Json { Json.Str { v: s.clone() } }
+
+pub fn jnum(n: u64) -> Json { Json.Num { text: "$n" } }
+
+pub fn jbool(b: bool) -> Json { Json.Bool { v: b } }
+
+pub fn jobj() -> Json { Json.Obj { keys: Vec.new(), vals: Vec.new() } }
+
+pub fn jarr() -> Json { Json.Arr { items: Vec.new() } }
+
+pub fn jstrs(xs: [str]) -> Json {
+    let items: Vec<Json> = Vec.new()
+    for x in xs { items.push(jstr(x)) }
+    Json.Arr { items }
+}
+
+/// Set `key` (replacing an existing member in place).
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    let .Obj { keys, vals } = j.clone() else { return }
+    let ks = keys
+    let vs = vals
+    let found = false
+    for k in 0..ks.len() {
+        if ks[k] == key {
+            vs[k] = value.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        ks.push(key.clone())
+        vs.push(value)
+    }
+    j = Json.Obj { keys: ks, vals: vs }
+}
+
+pub fn Json.push(mut j: Json, move value: Json) {
+    let .Arr { items } = j.clone() else { return }
+    let xs = items
+    xs.push(value)
+    j = Json.Arr { items: xs }
+}
+
+pub fn Json.get(j: Json, key: str) -> Option<Json> {
+    if j is .Obj { keys, vals } {
+        for k in 0..keys.len() { if keys[k] == key { return .Some(vals[k].clone()) } }
+    }
+    .None
+}
+
+/// Remove `key`, keeping the order of the rest.
+pub fn Json.without(j: Json, key: str) -> Json {
+    let out = jobj()
+    if j is .Obj { keys, vals } {
+        for k in 0..keys.len() { if keys[k] != key { out.set(keys[k], vals[k].clone()) } }
+    }
+    out
+}
+
+pub fn Json.keys(j: Json) -> Vec<str> {
+    if j is .Obj { keys, .. } { keys.clone() } else { Vec.new() }
+}
+
+pub fn Json.str_or(j: Json, fallback: str) -> str {
+    if j is .Str { v } { v.clone() } else { fallback.clone() }
+}
+
+pub fn Json.field_str(j: Json, key: str) -> str {
+    if j.get(key) is .Some(x) { x.str_or("") } else { "" }
+}
+
+pub fn Json.has(j: Json, key: str) -> bool { j.get(key).is_some() }
+
+priv fn hex_digit(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    digits[n..n + 1].clone()
+}
+
+pub fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let start = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc = if b == 34u8 { "\\\"" } else if b == 92u8 { "\\\\" } else if b == 10u8 { "\\n" } else if b == 13u8 { "\\r" } else if b == 9u8 { "\\t" } else if b == 8u8 { "\\b" } else if b == 12u8 { "\\f" } else if b < 32u8 { "\\u00${hex_digit(b.to_u64() / 16)}${hex_digit(b.to_u64() % 16)}" } else { "" }
+        if !esc.is_empty() {
+            out.push(s[start..i])
+            out.push(esc)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+}
+
+priv fn push_indent(mut out: str, level: u64) {
+    out.push("\n")
+    for _ in 0..level { out.push("  ") }
+}
+
+pub fn Json.write_pretty(j: Json, mut out: str, level: u64) {
+    match j {
+        .Null => out.push("null"),
+        .Bool { v } => out.push(if v { "true" } else { "false" }),
+        .Num { text } => out.push(text),
+        .Str { v } => push_json_str(mut out, v),
+        .Arr { items } => {
+            if items.is_empty() {
+                out.push("[]")
+            } else {
+                out.push("[")
+                for k in 0..items.len() {
+                    if k > 0 { out.push(",") }
+                    push_indent(mut out, level + 1)
+                    items[k].write_pretty(mut out, level + 1)
+                }
+                push_indent(mut out, level)
+                out.push("]")
+            }
+        }
+        .Obj { keys, vals } => {
+            if keys.is_empty() {
+                out.push("{}")
+            } else {
+                out.push("{")
+                for k in 0..keys.len() {
+                    if k > 0 { out.push(",") }
+                    push_indent(mut out, level + 1)
+                    push_json_str(mut out, keys[k])
+                    out.push(": ")
+                    vals[k].write_pretty(mut out, level + 1)
+                }
+                push_indent(mut out, level)
+                out.push("}")
+            }
+        }
+    }
+}
+
+pub fn Json.pretty(j: Json) -> str {
+    let out = ""
+    j.write_pretty(mut out, 0u64)
+    out
+}
+
+pub fn Json.write_canonical(j: Json, mut out: str) {
+    match j {
+        .Null => out.push("null"),
+        .Bool { v } => out.push(if v { "true" } else { "false" }),
+        .Num { text } => out.push(text),
+        .Str { v } => push_json_str(mut out, v),
+        .Arr { items } => {
+            out.push("[")
+            for k in 0..items.len() {
+                if k > 0 { out.push(",") }
+                items[k].write_canonical(mut out)
+            }
+            out.push("]")
+        }
+        .Obj { keys, vals } => {
+            let order = keys.clone()
+            order.sort()
+            out.push("{")
+            for k in 0..order.len() {
+                if k > 0 { out.push(",") }
+                push_json_str(mut out, order[k])
+                out.push(":")
+                for m in 0..keys.len() {
+                    if keys[m] == order[k] {
+                        vals[m].write_canonical(mut out)
+                        break
+                    }
+                }
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn Json.canonical(j: Json) -> str {
+    let out = ""
+    j.write_canonical(mut out)
+    out
+}
+
+priv fn from_value(v: std.json.Value) -> Json {
+    match v {
+        .Null => Json.Null,
+        .Bool { value } => Json.Bool { v: value },
+        .Number { .. } => Json.Num { text: "$v" },
+        .Str { value } => Json.Str { v: value.clone() },
+        .List { items } => {
+            let out: Vec<Json> = Vec.new()
+            for k in 0..items.len() { out.push(from_value(items[k])) }
+            Json.Arr { items: out }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec.new()
+            let vs: Vec<Json> = Vec.new()
+            for k in 0..keys.len() {
+                ks.push(keys[k].clone())
+                vs.push(from_value(values[k]))
+            }
+            Json.Obj { keys: ks, vals: vs }
+        }
+    }
+}
+
+pub struct JsonError {
+    message: str
+}
+
+pub fn parse_json(text: str) -> Json fails { JsonError } {
+    let v = std.json.Value.parse(text) catch { _ => fail JsonError { message: "not valid JSON" } }
+    from_value(v)
+}

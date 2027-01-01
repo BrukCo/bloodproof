@@ -1,0 +1,227 @@
+// All cryptography is OpenSSL's: BloodProof implements none.
+//
+// It runs the `openssl` command (OpenSSL 3.5 or later, for ML-DSA), found on
+// PATH or through BLOODPROOF_OPENSSL, with every input and output in files of
+// a private scratch directory:
+//
+// * fingerprints: `openssl dgst -sha512` or `-sha3-512`, one run per batch;
+// * signatures: ML-DSA (FIPS 204) through `openssl pkeyutl -rawin`, with the
+//   FIPS 204 context string `bloodproof-certificate/1`;
+// * keys: `openssl genpkey`, PKCS#8 PEM, encrypted with AES-256-CBC (PBKDF2)
+//   when BLOODPROOF_KEY_PASSPHRASE is set. The passphrase reaches OpenSSL as
+//   `env:BLOODPROOF_KEY_PASSPHRASE`, never on a command line.
+namespace bloodproof
+
+pub fn openssl_program() -> str needs { std.sys.Env } { env_or("BLOODPROOF_OPENSSL", "openssl") }
+
+priv fn openssl_hint() -> str { "install OpenSSL 3.5 or later or set BLOODPROOF_OPENSSL to its path" }
+
+pub fn passphrase_env() -> str { "BLOODPROOF_KEY_PASSPHRASE" }
+
+pub fn has_passphrase() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty(passphrase_env()).is_some() }
+
+/// `-passin` source: the environment variable when set, else an empty
+/// passphrase, so an encrypted key fails instead of prompting on a terminal.
+priv fn passin() -> str needs { std.sys.Env } {
+    if has_passphrase() { "env:${passphrase_env()}" } else { "pass:" }
+}
+
+priv fn openssl(args: [str]) -> ToolRun needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    run_tool(openssl_program(), args, openssl_hint())?
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = s.trim().lines()
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// `openssl version`, e.g. `OpenSSL 3.5.1 1 Jul 2025`.
+pub fn openssl_version() -> str needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    first_line(openssl(["version"])?.stdout)
+}
+
+pub fn hash_flag(alg: str) -> str { if alg == "sha3-512" { "-sha3-512" } else { "-sha512" } }
+
+pub fn is_hash(alg: str) -> bool { alg == "sha512" || alg == "sha3-512" }
+
+/// Hex digests of each input, in order, from one OpenSSL run.
+pub fn digests(mut scratch: Scratch, alg: str, inputs: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let out: Vec<str> = Vec.new()
+    if inputs.is_empty() { return out }
+    let args: Vec<str> = ["dgst", hash_flag(alg), "-r"]
+    for x in inputs {
+        let path = scratch.file("in")
+        write_file(path, x)?
+        args.push(path)
+    }
+    let r = openssl(args)?
+    if r.code != 0 { fail ToolError { message: "openssl dgst failed: ${first_line(r.stderr)}" } }
+    for line in r.stdout.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        // "HEX *path"
+        let sp = l.find(" ") catch { _ => l.len() }
+        out.push(l[0..sp].clone())
+    }
+    if out.len() != inputs.len() { fail ToolError { message: "openssl dgst gave ${out.len()} digest(s) for ${inputs.len()} input(s)" } }
+    out
+}
+
+// ---- keys -------------------------------------------------------------------------
+
+pub fn sig_algorithms() -> Vec<str> { ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] }
+
+pub fn default_sig_alg() -> str { "ML-DSA-65" }
+
+pub fn sig_context() -> str { "bloodproof-certificate/1" }
+
+/// A public key: its algorithm, its raw bytes and their SHA-512 key id.
+pub struct PublicKey {
+    alg: str
+    raw: Vec<u8>
+    key_id: str
+    path: str
+}
+
+priv struct Tlv {
+    tag: u8
+    start: u64
+    len: u64
+}
+
+priv fn read_tlv(b: [u8], at: u64) -> Tlv fails { ToolError } {
+    if at + 2 > b.len() { fail ToolError { message: "truncated DER" } }
+    let tag = b[at]
+    let first = b[at + 1]
+    if first < 128u8 { return Tlv { tag, start: at + 2, len: first.to_u64() } }
+    let count = (first - 128u8).to_u64()
+    if count == 0 || count > 3 || at + 2 + count > b.len() { fail ToolError { message: "unsupported DER length" } }
+    let len = 0u64
+    for k in 0..count { len = len * 256 + b[at + 2 + k].to_u64() }
+    Tlv { tag, start: at + 2 + count, len }
+}
+
+// The id-ml-dsa OIDs 2.16.840.1.101.3.4.3.{17,18,19}: 9 bytes, the last names the level.
+priv fn alg_of_oid(oid: [u8]) -> str {
+    let prefix: [u8; 8] = [96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 3u8]
+    if oid.len() != 9 { return "" }
+    for k in 0..8 { if oid[k] != prefix[k] { return "" } }
+    match oid[8] {
+        17 => "ML-DSA-44",
+        18 => "ML-DSA-65",
+        19 => "ML-DSA-87",
+        _ => "",
+    }
+}
+
+/// Algorithm and raw key from a SubjectPublicKeyInfo (DER).
+pub fn parse_spki(der: [u8]) -> (str, Vec<u8>) fails { ToolError } {
+    let outer = read_tlv(der, 0u64)?
+    if outer.tag != 48u8 { fail ToolError { message: "not a SubjectPublicKeyInfo" } }
+    let algid = read_tlv(der, outer.start)?
+    let oid = read_tlv(der, algid.start)?
+    if algid.tag != 48u8 || oid.tag != 6u8 { fail ToolError { message: "not a SubjectPublicKeyInfo" } }
+    let alg = alg_of_oid(der[oid.start..oid.start + oid.len])
+    if alg.is_empty() { fail ToolError { message: "not an ML-DSA key" } }
+    let bits_at = algid.start + algid.len
+    let bitstr = read_tlv(der, bits_at)?
+    if bitstr.tag != 3u8 || bitstr.len < 1 || bitstr.start + bitstr.len > der.len() { fail ToolError { message: "malformed public key" } }
+    (alg, der[bitstr.start + 1..bitstr.start + bitstr.len].to_vec())
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError } {
+    std.sys.Fs.read(path) catch { _ => fail ToolError { message: "cannot read $path" } }
+}
+
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
+    std.sys.Fs.write(path, bytes.to_vec()) catch { _ => fail ToolError { message: "cannot write $path" } }
+}
+
+priv fn key_id_of(mut scratch: Scratch, raw: [u8]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let path = scratch.file("raw")
+    write_bytes(path, raw)?
+    let r = openssl(["dgst", "-sha512", "-r", path.clone()])?
+    if r.code != 0 { fail ToolError { message: "openssl dgst failed: ${first_line(r.stderr)}" } }
+    let l = r.stdout.trim()
+    let sp = l.find(" ") catch { _ => l.len() }
+    "sha512:${l[0..sp]}"
+}
+
+/// Load a public key (PEM).
+pub fn load_public(mut scratch: Scratch, path: str) -> PublicKey needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { fail ToolError { message: "$path: no such file" } }
+    let der = scratch.file("der")
+    let r = openssl(["pkey", "-pubin", "-in", path.clone(), "-outform", "DER", "-out", der.clone()])?
+    if r.code != 0 { fail ToolError { message: "$path: not a public key OpenSSL can read (${first_line(r.stderr)})" } }
+    let (alg, raw) = parse_spki(read_bytes(der)?)?
+    let kid = key_id_of(mut scratch, raw)?
+    PublicKey { alg, raw, key_id: kid, path: path.clone() }
+}
+
+/// The public half of a private key (PEM), checking that OpenSSL can use it.
+pub fn public_of_private(mut scratch: Scratch, path: str) -> PublicKey needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { fail ToolError { message: "$path: no such file" } }
+    let der = scratch.file("der")
+    let r = openssl(["pkey", "-in", path.clone(), "-passin", passin(), "-pubout", "-outform", "DER", "-out", der.clone()])?
+    if r.code != 0 {
+        fail ToolError { message: "$path: cannot load the private key (${first_line(r.stderr)}); set ${passphrase_env()} if it is encrypted" }
+    }
+    let (alg, raw) = parse_spki(read_bytes(der)?)?
+    let kid = key_id_of(mut scratch, raw)?
+    PublicKey { alg, raw, key_id: kid, path: path.clone() }
+}
+
+/// Create a key pair. Refuses to overwrite; the private key is written with mode 0600.
+pub fn keygen(mut scratch: Scratch, private_path: str, public_path: str, alg: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if !sig_algorithms().contains(alg) { fail ToolError { message: "unknown algorithm $alg" } }
+    for path in [private_path.clone(), public_path.clone()] {
+        if std.sys.Fs.exists(path) catch { _ => false } { fail ToolError { message: "$path exists; refusing to overwrite a key" } }
+    }
+    let args: Vec<str> = ["genpkey", "-algorithm", alg.clone()]
+    if has_passphrase() {
+        args.push("-aes-256-cbc")
+        args.push("-pass")
+        args.push("env:${passphrase_env()}")
+    }
+    let r = openssl(args)?
+    if r.code != 0 || !r.stdout.contains("PRIVATE KEY") {
+        fail ToolError { message: "openssl genpkey $alg failed (${first_line(r.stderr)}); ML-DSA needs OpenSSL 3.5 or later" }
+    }
+    // Create the file exclusively, make it private, then write the key.
+    let fd = std.sys.Fs.open(private_path, std.sys.OpenHow.CreateNew) catch { _ => fail ToolError { message: "cannot create $private_path" } }
+    let wrote = try {
+        std.sys.set_file_mode(fd, 384u32)?
+        std.sys.Fs.write_all(fd, r.stdout)?
+        true
+    } catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote { fail ToolError { message: "cannot write $private_path" } }
+    let pr = openssl(["pkey", "-in", private_path.clone(), "-passin", passin(), "-pubout"])?
+    if pr.code != 0 { fail ToolError { message: "cannot derive the public key: ${first_line(pr.stderr)}" } }
+    let pfd = std.sys.Fs.open(public_path, std.sys.OpenHow.CreateNew) catch { _ => fail ToolError { message: "cannot create $public_path" } }
+    let pub_ok = try { std.sys.Fs.write_all(pfd, pr.stdout)?
+        true } catch { _ => false }
+    std.sys.Fs.close_quiet(move pfd)
+    if !pub_ok { fail ToolError { message: "cannot write $public_path" } }
+    load_public(mut scratch, public_path)?.key_id
+}
+
+/// Sign `message` with a private key; returns the raw signature.
+pub fn sign_bytes(mut scratch: Scratch, key_path: str, message: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let msg = scratch.file("msg")
+    let sig = scratch.file("sig")
+    write_file(msg, message)?
+    let r = openssl(["pkeyutl", "-sign", "-inkey", key_path.clone(), "-passin", passin(), "-rawin", "-in", msg.clone(), "-out", sig.clone(), "-pkeyopt", "context-string:${sig_context()}"])?
+    if r.code != 0 { fail ToolError { message: "openssl could not sign with $key_path (${first_line(r.stderr)})" } }
+    read_bytes(sig)?
+}
+
+/// Does `signature` verify over `message` under the public key at `key_path`?
+pub fn verify_bytes(mut scratch: Scratch, key_path: str, message: str, signature: [u8]) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let msg = scratch.file("msg")
+    let sig = scratch.file("sig")
+    write_file(msg, message)?
+    write_bytes(sig, signature)?
+    let r = openssl(["pkeyutl", "-verify", "-pubin", "-inkey", key_path.clone(), "-rawin", "-in", msg.clone(), "-sigfile", sig.clone(), "-pkeyopt", "context-string:${sig_context()}"])?
+    r.code == 0
+}

@@ -1,0 +1,682 @@
+// Parser: Blood source -> definitions.
+//
+// Every top-level item becomes a `Def`, because every definition must carry
+// its proof. Functions inside the provable subset get a full tree. Anything
+// else is still recorded, with the reason BloodProof cannot model it, so that
+// it is refused (or listed as trusted) instead of being skipped in silence.
+//
+// Proof annotations are `///` doc comments, so annotated files stay valid Blood:
+//
+//     /// proof: decreases n
+//     /// proof: trusted <reason>
+namespace bloodproof
+
+pub struct Unsupported {
+    message: str
+    line: u64
+    col: u64
+}
+
+pub struct Parser {
+    t: Vec<Token>
+    i: u64
+    file: str
+    body_started: bool
+}
+
+pub struct Attr {
+    name: str
+    arg: str
+}
+
+priv fn item_start_word(text: str) -> bool {
+    text == "pub" || text == "priv" || text == "fn" || text == "struct" || text == "enum" || text == "type" || text == "trait" || text == "impl" || text == "namespace" || text == "@" || text == "test" || text == "const" || text == "linear" || text == "extern" || text == "bench"
+}
+
+/// Items with no executable code and so no proof obligation.
+priv fn data_item(text: str) -> bool { text == "struct" || text == "enum" || text == "test" }
+
+/// Attributes that do not change what a function computes.
+priv fn harmless_attr(text: str) -> bool {
+    text == "inline" || text == "noinline" || text == "cold" || text == "budget" || text == "doc"
+}
+
+/// Keywords outside the subset, and how to name them in a refusal.
+priv fn unsupported_keyword(text: str) -> str {
+    match text {
+        "match" => "`match`",
+        "loop" => "`loop`",
+        "while" => "`while` loops",
+        "for" => "`for` loops",
+        "try" => "`try`/`catch`",
+        "defer" => "`defer`",
+        "fail" => "`fail`",
+        "provide" => "`provide`",
+        "break" => "`break`",
+        "continue" => "`continue`",
+        _ => "",
+    }
+}
+
+priv fn is_comparison(text: str) -> bool {
+    text == "==" || text == "!=" || text == "<" || text == "<=" || text == ">" || text == ">="
+}
+
+priv fn compound_op(text: str) -> str {
+    match text {
+        "+=" => "+",
+        "-=" => "-",
+        "*=" => "*",
+        "/=" => "/",
+        "%=" => "%",
+        _ => "",
+    }
+}
+
+priv fn is_open(t: Token) -> bool { t.kind == Kind.Op && (t.text == "(" || t.text == "{" || t.text == "[") }
+
+priv fn is_close(t: Token) -> bool { t.kind == Kind.Op && (t.text == ")" || t.text == "}" || t.text == "]") }
+
+pub fn trim_text(s: str) -> str { s.trim() }
+
+/// Parse one file's source. `file` names it in messages and certificates.
+pub fn parse_source(file: str, src: str) -> Module fails { LexError } {
+    let p = Parser { t: lex(src)?, i: 0u64, file: file.clone(), body_started: false }
+    p.module()
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+priv fn Parser.idx(p: Parser, k: u64) -> u64 { std.num.min(p.i + k, p.t.len() - 1) }
+
+pub fn Parser.tok(p: Parser, k: u64) -> Token { p.t[p.idx(k)].clone() }
+
+pub fn Parser.kind(p: Parser, k: u64) -> Kind { p.t[p.idx(k)].kind }
+
+pub fn Parser.text(p: Parser, k: u64) -> str { p.t[p.idx(k)].text.clone() }
+
+pub fn Parser.nl(p: Parser, k: u64) -> bool { p.t[p.idx(k)].nl_before }
+
+pub fn Parser.at(p: Parser, text: str) -> bool { p.at_k(text, 0u64) }
+
+pub fn Parser.at_k(p: Parser, text: str, k: u64) -> bool {
+    let t = p.t[p.idx(k)]
+    t.text == text && (t.kind == Kind.Op || t.kind == Kind.Ident)
+}
+
+pub fn Parser.eof(p: Parser) -> bool { p.kind(0u64) == Kind.Eof }
+
+pub fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.tok(0u64)
+    p.i = std.num.min(p.i + 1, p.t.len() - 1)
+    t
+}
+
+priv fn shown(text: str) -> str { if text.is_empty() { "end of file" } else { text.clone() } }
+
+priv fn unsupported_at(message: str, t: Token) -> Unsupported {
+    Unsupported { message: message.clone(), line: t.line, col: t.col }
+}
+
+pub fn Parser.expect(mut p: Parser, text: str) -> Token fails { Unsupported } {
+    if !p.at(text) {
+        let t = p.tok(0u64)
+        fail unsupported_at("expected `$text`, found `${shown(t.text)}`", t)
+    }
+    p.advance()
+}
+
+pub fn Parser.ident(mut p: Parser) -> Token fails { Unsupported } {
+    let t = p.tok(0u64)
+    if t.kind != Kind.Ident { fail unsupported_at("expected a name, found `${shown(t.text)}`", t) }
+    p.advance()
+}
+
+/// Skip to the next top-level item, whatever this one contains.
+pub fn Parser.skip_item(mut p: Parser, start: u64) {
+    p.i = start
+    let depth = 0u64
+    let first = true
+    loop {
+        if p.eof() { break }
+        let t = p.tok(0u64)
+        if !first && depth == 0 && t.nl_before && (t.kind == Kind.Doc || ((t.kind == Kind.Op || t.kind == Kind.Ident) && item_start_word(t.text))) {
+            break
+        }
+        if is_open(t) { depth = depth + 1 } else if is_close(t) { depth = if depth > 0 { depth - 1 } else { 0u64 } }
+        let _ = p.advance()
+        first = false
+    }
+}
+
+pub fn Parser.skip_group(mut p: Parser) {
+    let depth = 0u64
+    loop {
+        if p.eof() { break }
+        let t = p.advance()
+        if is_open(t) {
+            depth = depth + 1
+        } else if is_close(t) {
+            if depth <= 1 { break }
+            depth = depth - 1
+        }
+    }
+}
+
+pub fn Parser.path(mut p: Parser) -> str fails { Unsupported } {
+    let out = p.ident()?.text
+    loop {
+        if !(p.at(".") && p.kind(1u64) == Kind.Ident) { break }
+        let _ = p.advance()
+        out.push(".")
+        out.push(p.advance().text)
+    }
+    out
+}
+
+// ---- items ------------------------------------------------------------------
+
+priv fn qualify(ns: str, name: str) -> str { if ns.is_empty() { name.clone() } else { "$ns.$name" } }
+
+priv fn empty_def(name: str, ns: str, file: str, line: u64, kind: str) -> Def {
+    Def {
+        name: name.clone(),
+        qualname: qualify(ns, name),
+        ns: ns.clone(),
+        file: file.clone(),
+        line,
+        kind: kind.clone(),
+        item_tokens: Vec.new(),
+        contract_tokens: Vec.new(),
+        trusted: .None,
+        unsupported: .None,
+        params: Vec.new(),
+        ret: "unit",
+        pre: .None,
+        post: .None,
+        measure: .None,
+        body: .None,
+        wrap: false,
+        unsupported_signature: .None,
+    }
+}
+
+pub fn Parser.module(mut p: Parser) -> Module {
+    let defs: Vec<Def> = Vec.new()
+    let ns = ""
+    let docs: Vec<Token> = Vec.new()
+    let attrs: Vec<Attr> = Vec.new()
+    let item_start = 0u64
+    let has_start = false
+    loop {
+        if p.eof() { break }
+        let t = p.tok(0u64)
+        if t.kind == Kind.Doc {
+            if !has_start {
+                item_start = p.i
+                has_start = true
+            }
+            docs.push(p.advance())
+            continue
+        }
+        if p.at("@") {
+            if !has_start {
+                item_start = p.i
+                has_start = true
+            }
+            let _ = p.advance()
+            let name = try { p.ident()?.text } catch { _ => "" }
+            let arg = ""
+            if p.at("(") {
+                let arg_start = p.i
+                p.skip_group()
+                arg = render(p.t.slice(arg_start + 1, p.i - 1))
+            }
+            attrs.push(Attr { name, arg })
+            continue
+        }
+        if p.at("namespace") {
+            let _ = p.advance()
+            ns = try { p.path()? } catch { _ => "" }
+            docs.clear()
+            attrs.clear()
+            has_start = false
+            continue
+        }
+        let start = if has_start { item_start } else { p.i }
+        let kw_index = p.i
+        if p.at("pub") || p.at("priv") { let _ = p.advance() }
+        if p.at("fn") {
+            defs.push(p.fn_def(ns, docs, attrs, start))
+        } else {
+            let kw = p.tok(0u64)
+            let keyword = kw.text.clone()
+            let name = if p.kind(1u64) == Kind.Ident { p.text(1u64) } else { keyword.clone() }
+            p.skip_item(kw_index)
+            if !data_item(keyword) {
+                let d = empty_def(name, ns, p.file, kw.line, keyword)
+                d.item_tokens = p.t.slice(start, p.i)
+                d.contract_tokens = p.t.slice(start, p.i)
+                d.unsupported = .Some("`$keyword` items are outside the provable subset")
+                let dirs = try { directives(p.file, docs)? } catch {
+                    Unsupported { message, line, col } => {
+                        d.unsupported = .Some("$message at $line:$col")
+                        Directives { measure: .None, trusted: .None }
+                    }
+                }
+                d.trusted = dirs.trusted
+                defs.push(d)
+            }
+        }
+        docs.clear()
+        attrs.clear()
+        has_start = false
+    }
+    Module { file: p.file.clone(), defs }
+}
+
+pub struct Directives {
+    measure: Option<Contract>
+    trusted: Option<str>
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let a = 0u64
+    let b = t.len()
+    loop {
+        if !(a < b && t.byte(a) == 34u8) { break }
+        a = a + 1
+    }
+    loop {
+        if !(b > a && t.byte(b - 1) == 34u8) { break }
+        b = b - 1
+    }
+    t[a..b].clone()
+}
+
+/// Read `/// proof: ...` annotations.
+pub fn directives(file: str, docs: [Token]) -> Directives fails { Unsupported } {
+    let measure: Option<Contract> = .None
+    let trusted: Option<str> = .None
+    for doc in docs {
+        let text = doc.text.trim()
+        if !text.starts_with("proof:") { continue }
+        let rest = text[6..text.len()].trim()
+        if rest.starts_with("decreases") {
+            let src = rest[9..rest.len()].trim()
+            let toks = try { lex_from(src, doc.line, doc.col)? } catch {
+                LexError { message, .. } => { fail unsupported_at(message, doc) }
+            }
+            let sub = Parser { t: toks, i: 0u64, file: file.clone(), body_started: false }
+            let e = sub.expr()?
+            if !sub.eof() { fail unsupported_at("unexpected text after the `decreases` measure", sub.tok(0u64)) }
+            measure = .Some(Contract { expr: e, text: src })
+        } else if rest.starts_with("trusted") {
+            let reason = strip_quotes(rest[7..rest.len()])
+            trusted = .Some(if reason.is_empty() { "no reason given" } else { reason })
+        } else {
+            fail unsupported_at("unknown proof annotation `$rest` (use `decreases <expr>` or `trusted <reason>`)", doc)
+        }
+    }
+    Directives { measure, trusted }
+}
+
+pub fn Parser.fn_def(mut p: Parser, ns: str, docs: [Token], attrs: [Attr], start: u64) -> Def {
+    let fn_index = p.i
+    let fn_tok = p.advance()
+    let name = try { p.path()? } catch { _ => "?" }
+    let d = empty_def(name, ns, p.file, fn_tok.line, "fn")
+    p.body_started = false
+    let _ = try { p.fn_parts(mut d, docs, attrs, fn_tok)? } catch {
+        Unsupported { message, line, col } => {
+            if !p.body_started {
+                d.unsupported_signature = .Some(message.clone())
+                d.params = Vec.new()
+                d.ret = "unit"
+                d.pre = .None
+                d.post = .None
+            }
+            d.unsupported = .Some("$message at $line:$col")
+            d.body = .None
+            p.skip_item(fn_index)
+            if d.contract_tokens.is_empty() { d.contract_tokens = p.t.slice(start, p.i) }
+        }
+    }
+    d.item_tokens = p.t.slice(start, p.i)
+    d
+}
+
+priv fn Parser.fn_parts(mut p: Parser, mut d: Def, docs: [Token], attrs: [Attr], fn_tok: Token) fails { Unsupported } {
+    let sig_start = p.i
+    let dirs = directives(p.file, docs)?
+    d.measure = dirs.measure
+    d.trusted = dirs.trusted
+    for a in attrs {
+        if a.name == "overflow" && (a.arg == "wrap" || a.arg == "trap") {
+            d.wrap = a.arg == "wrap"
+        } else if !harmless_attr(a.name) {
+            fail unsupported_at("attribute `@${a.name}`", fn_tok)
+        }
+    }
+    if d.name.contains(".") { fail unsupported_at("methods (`T.f`)", fn_tok) }
+    if p.at("<") { fail unsupported_at("generic functions", p.tok(0u64)) }
+    let _ = p.expect("(")?
+    loop {
+        if p.at(")") { break }
+        if p.at("mut") || p.at("move") { fail unsupported_at("`${p.text(0u64)}` parameters", p.tok(0u64)) }
+        let pname = p.ident()?.text
+        let _ = p.expect(":")?
+        let ty = p.type_name()?
+        d.params.push(Param { name: pname, ty })
+        if !p.at(")") { let _ = p.expect(",")? }
+    }
+    let _ = p.expect(")")?
+    if p.at("->") {
+        let _ = p.advance()
+        d.ret = p.type_name()?
+    }
+    loop {
+        if p.at("{") { break }
+        if p.at("needs") { fail unsupported_at("effects (`needs`)", p.tok(0u64)) }
+        if p.at("fails") { fail unsupported_at("failures (`fails`)", p.tok(0u64)) }
+        if p.at("requires") {
+            let _ = p.advance()
+            let s = p.i
+            let e = p.expr()?
+            d.pre = .Some(Contract { expr: e, text: render(p.t.slice(s, p.i)) })
+        } else if p.at("ensures") {
+            let _ = p.advance()
+            let _ = p.expect("{")?
+            let binder = p.ident()?.text
+            let _ = p.expect("=>")?
+            let s = p.i
+            let e = p.expr()?
+            let text = render(p.t.slice(s, p.i))
+            let _ = p.expect("}")?
+            d.post = .Some(Ensures { binder, contract: Contract { expr: e, text } })
+        } else {
+            fail unsupported_at("unexpected `${shown(p.text(0u64))}` in the signature", p.tok(0u64))
+        }
+    }
+    p.body_started = true
+    let ct: Vec<Token> = Vec.new()
+    for t in docs { if t.text.trim().starts_with("proof:") { ct.push(t.clone()) } }
+    for t in p.t.slice(sig_start, p.i) { ct.push(t.clone()) }
+    d.contract_tokens = ct
+    d.body = .Some(p.block()?)
+}
+
+pub fn Parser.type_name(mut p: Parser) -> str fails { Unsupported } {
+    let t = p.tok(0u64)
+    if t.kind == Kind.Ident && is_scalar(t.text) && !p.at_k("<", 1u64) && !p.at_k(".", 1u64) {
+        return p.advance().text
+    }
+    fail unsupported_at("type `${shown(t.text)}` (only u8..u64, i8..i64 and bool are modelled)", t)
+}
+
+// ---- statements -------------------------------------------------------------
+
+pub fn Parser.block(mut p: Parser) -> Block fails { Unsupported } {
+    let open = p.expect("{")?
+    let stmts: Vec<Stmt> = Vec.new()
+    let tail: Option<Expr> = .None
+    loop {
+        if p.at("}") { break }
+        let t = p.tok(0u64)
+        if t.kind == Kind.Eof { fail unsupported_at("unterminated block", open) }
+        if t.kind == Kind.Ident && !unsupported_keyword(t.text).is_empty() {
+            fail unsupported_at(unsupported_keyword(t.text), t)
+        }
+        if p.at("let") {
+            let _ = p.advance()
+            if p.kind(0u64) != Kind.Ident { fail unsupported_at("pattern `let`", p.tok(0u64)) }
+            let name = p.advance().text
+            let ty = ""
+            if p.at(":") {
+                let _ = p.advance()
+                ty = p.type_name()?
+            }
+            let _ = p.expect("=")?
+            let value = p.expr()?
+            stmts.push(Stmt.Let { line: t.line, col: t.col, name, ty, value })
+        } else if p.at("return") {
+            let _ = p.advance()
+            let value: Option<Expr> = if p.at("}") || p.nl(0u64) { .None } else { .Some(p.expr()?) }
+            stmts.push(Stmt.Return { line: t.line, col: t.col, value })
+        } else if p.at("assert") {
+            let _ = p.advance()
+            let cond = p.expr()?
+            stmts.push(Stmt.Assert { line: t.line, col: t.col, cond })
+        } else if t.kind == Kind.Ident && p.kind(1u64) == Kind.Op && (p.text(1u64) == "=" || !compound_op(p.text(1u64)).is_empty()) {
+            let _ = p.advance()
+            let op = p.advance().text
+            let value = p.expr()?
+            let c = compound_op(op)
+            let assigned = if c.is_empty() {
+                value
+            } else {
+                Expr.Binary { line: t.line, col: t.col, op: c, left: Expr.Name { line: t.line, col: t.col, path: [t.text.clone()] }, right: value }
+            }
+            stmts.push(Stmt.Assign { line: t.line, col: t.col, name: t.text.clone(), value: assigned })
+        } else {
+            let e = p.expr()?
+            if p.at("}") {
+                tail = .Some(e)
+                break
+            }
+            stmts.push(Stmt.ExprStmt { line: t.line, col: t.col, expr: e })
+        }
+        if !p.at("}") && !p.nl(0u64) {
+            if p.at(";") { fail unsupported_at("`;` (Blood separates statements with line breaks)", p.tok(0u64)) }
+            fail unsupported_at("unexpected `${shown(p.text(0u64))}`", p.tok(0u64))
+        }
+    }
+    let _ = p.expect("}")?
+    Block { line: open.line, col: open.col, stmts, tail }
+}
+
+// ---- expressions ------------------------------------------------------------
+
+pub fn Parser.expr(mut p: Parser) -> Expr fails { Unsupported } { p.or_expr()? }
+
+// A `-` that starts a line begins a new statement, not a subtraction.
+priv fn Parser.continues(p: Parser, op: str) -> bool { p.at(op) && !(op == "-" && p.nl(0u64)) }
+
+priv fn binary(t: Token, op: str, move left: Expr, move right: Expr) -> Expr {
+    Expr.Binary { line: t.line, col: t.col, op: op.clone(), left, right }
+}
+
+priv fn Parser.or_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.and_expr()?
+    loop {
+        if !p.continues("||") { break }
+        let t = p.advance()
+        let right = p.and_expr()?
+        left = binary(t, "||", move left, move right)
+    }
+    left
+}
+
+priv fn Parser.and_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.cmp_expr()?
+    loop {
+        if !p.continues("&&") { break }
+        let t = p.advance()
+        let right = p.cmp_expr()?
+        left = binary(t, "&&", move left, move right)
+    }
+    left
+}
+
+priv fn Parser.cmp_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.add_expr()?
+    if p.kind(0u64) == Kind.Op && is_comparison(p.text(0u64)) {
+        let t = p.advance()
+        let right = p.add_expr()?
+        left = binary(t, t.text, move left, move right)
+        if p.kind(0u64) == Kind.Op && is_comparison(p.text(0u64)) { fail unsupported_at("chained comparison", p.tok(0u64)) }
+    } else if p.at("is") {
+        fail unsupported_at("`is` patterns", p.tok(0u64))
+    }
+    left
+}
+
+priv fn Parser.add_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.mul_expr()?
+    loop {
+        if !(p.continues("+") || p.continues("-")) { break }
+        let t = p.advance()
+        let right = p.mul_expr()?
+        left = binary(t, t.text, move left, move right)
+    }
+    left
+}
+
+priv fn Parser.mul_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let left = p.unary_expr()?
+    loop {
+        if !(p.at("*") || p.at("/") || p.at("%")) { break }
+        let t = p.advance()
+        let right = p.unary_expr()?
+        left = binary(t, t.text, move left, move right)
+    }
+    for op in ["&", "|", "^", "<<", ">>"] {
+        if p.at(op) { fail unsupported_at("bitwise operator `$op`", p.tok(0u64)) }
+    }
+    if p.at("??") { fail unsupported_at("`??`", p.tok(0u64)) }
+    left
+}
+
+priv fn Parser.unary_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.tok(0u64)
+    if p.at("!") {
+        let _ = p.advance()
+        let operand = p.unary_expr()?
+        return Expr.Unary { line: t.line, col: t.col, op: "!", operand }
+    }
+    if p.at("-") {
+        let _ = p.advance()
+        if p.kind(0u64) == Kind.Int {
+            let lit = p.int_lit()?
+            let neg = if lit is .IntLit { value, suffix, .. } {
+                Expr.IntLit { line: t.line, col: t.col, value: value.neg(), suffix: suffix.clone() }
+            } else { lit }
+            return p.postfix(neg)?
+        }
+        let operand = p.unary_expr()?
+        return Expr.Unary { line: t.line, col: t.col, op: "-", operand }
+    }
+    let e = p.primary()?
+    p.postfix(e)?
+}
+
+priv fn Parser.postfix(mut p: Parser, move e: Expr) -> Expr fails { Unsupported } {
+    let out = e
+    loop {
+        if p.at(".") && p.kind(1u64) == Kind.Ident {
+            let _ = p.advance()
+            let name_tok = p.advance()
+            if !(p.at("(") && !p.nl(0u64)) { fail unsupported_at("field access", name_tok) }
+            let args = p.args()?
+            out = Expr.Method { line: name_tok.line, col: name_tok.col, receiver: out, name: name_tok.text.clone(), args }
+        } else if p.at("?") {
+            fail unsupported_at("failure propagation `?`", p.tok(0u64))
+        } else if p.at("[") {
+            fail unsupported_at("indexing", p.tok(0u64))
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn Parser.args(mut p: Parser) -> Vec<Expr> fails { Unsupported } {
+    let _ = p.expect("(")?
+    let out: Vec<Expr> = Vec.new()
+    loop {
+        if p.at(")") { break }
+        out.push(p.expr()?)
+        if p.at(":") { fail unsupported_at("labelled arguments", p.tok(0u64)) }
+        if !p.at(")") { let _ = p.expect(",")? }
+    }
+    let _ = p.expect(")")?
+    out
+}
+
+priv fn Parser.int_lit(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.advance()
+    let text = t.text.replace("_", "")
+    let suffix = ""
+    for s in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        if text.ends_with(s) {
+            suffix = s.clone()
+            text = text[0..text.len() - s.len()].clone()
+            break
+        }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    let value = if lower.starts_with("0x") {
+        std.bigint.BigInt.parse_radix(text[2..text.len()], 16u32) catch { _ => fail unsupported_at("malformed integer `${t.text}`", t) }
+    } else if lower.starts_with("0b") {
+        std.bigint.BigInt.parse_radix(text[2..text.len()], 2u32) catch { _ => fail unsupported_at("malformed integer `${t.text}`", t) }
+    } else {
+        std.bigint.BigInt.parse(text) catch { _ => fail unsupported_at("malformed integer `${t.text}`", t) }
+    }
+    Expr.IntLit { line: t.line, col: t.col, value, suffix }
+}
+
+priv fn Parser.primary(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.tok(0u64)
+    if t.kind == Kind.Int { return p.int_lit()? }
+    if t.kind == Kind.Float { fail unsupported_at("floating point", t) }
+    if t.kind == Kind.Str { fail unsupported_at("strings", t) }
+    if p.at("true") || p.at("false") {
+        let _ = p.advance()
+        return Expr.BoolLit { line: t.line, col: t.col, value: t.text == "true" }
+    }
+    if p.at("(") {
+        let _ = p.advance()
+        let e = p.expr()?
+        if p.at(",") { fail unsupported_at("tuples", p.tok(0u64)) }
+        let _ = p.expect(")")?
+        return e
+    }
+    if p.at("if") { return p.if_expr()? }
+    if t.kind == Kind.Ident && !unsupported_keyword(t.text).is_empty() { fail unsupported_at(unsupported_keyword(t.text), t) }
+    if t.kind == Kind.Ident {
+        let parts: Vec<str> = [p.advance().text]
+        loop {
+            if !(p.at(".") && p.kind(1u64) == Kind.Ident) { break }
+            // `x.to_u64()` stays a call here; `postfix` handles `(expr).m()`.
+            let _ = p.advance()
+            parts.push(p.advance().text.clone())
+        }
+        if p.at("(") && !p.nl(0u64) {
+            let args = p.args()?
+            return Expr.Call { line: t.line, col: t.col, path: parts, args }
+        }
+        if p.at("{") && parts[0].byte(0) >= 65u8 && parts[0].byte(0) <= 90u8 { fail unsupported_at("struct literals", p.tok(0u64)) }
+        return Expr.Name { line: t.line, col: t.col, path: parts }
+    }
+    if p.at("{") { fail unsupported_at("block expressions", t) }
+    if p.at(".") { fail unsupported_at("enum values", t) }
+    fail unsupported_at("unexpected `${shown(t.text)}`", t)
+}
+
+priv fn Parser.if_expr(mut p: Parser) -> Expr fails { Unsupported } {
+    let t = p.expect("if")?
+    let cond = p.expr()?
+    let then = p.block()?
+    let else_: Option<Block> = .None
+    if p.at("else") {
+        let _ = p.advance()
+        if p.at("if") {
+            let inner = p.if_expr()?
+            else_ = .Some(Block { line: inner.line(), col: inner.col(), stmts: Vec.new(), tail: .Some(inner) })
+        } else {
+            else_ = .Some(p.block()?)
+        }
+    }
+    Expr.If { line: t.line, col: t.col, cond, then, else_ }
+}

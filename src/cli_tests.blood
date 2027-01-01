@@ -1,0 +1,342 @@
+// Certificates, the build gate and ML-DSA signatures, through the command line.
+namespace bloodproof
+
+pub struct CliOut {
+    code: u8
+    out: str
+}
+
+pub fn cli(args: [str]) -> CliOut needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let out = ""
+    let code = run_cli(args, mut out)
+    CliOut { code, out }
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "" } }
+
+fn write(path: str, text: str) needs { std.sys.Fs } { let _ = std.sys.write_text(path, text) catch { _ => () } }
+
+fn copy_ledger(dir: str) -> str needs { std.sys.Fs } {
+    let src = std.path.join(dir, "ledger.blood")
+    write(src, read("examples/ledger.blood"))
+    src
+}
+
+fn replace_in(path: str, from: str, to: str) needs { std.sys.Fs, std.test.Asserts } {
+    let text = read(path)
+    assert text.contains(from)
+    write(path, text.replace(from, to))
+}
+
+/// Run the test body with no passphrase in the environment.
+fn no_passphrase() -> std.sys.EnvPatch { std.sys.EnvPatch.new().unset(passphrase_env()) }
+
+test "a fresh certificate checks" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-cert")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 0
+        assert r.out.contains("Every definition has its proof, and the certificate matches.")
+        let data = parse_json(read(cert))?
+        std.test.assert_eq("hash", data.field_str("hash"), "sha512")
+        let fee = (data.get("defs") ?? jobj()).get("ledger.fee") ?? jobj()
+        assert fee.field_str("contract").starts_with("sha512:")
+        assert fee.field_str("contract").len() == 7 + 128
+        let main_entry = (data.get("defs") ?? jobj()).get("ledger.main") ?? jobj()
+        std.test.assert_eq("main", main_entry.field_str("verdict"), "trusted")
+    }
+}
+
+test "SHA3-512 is available and recorded" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-sha3")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--hash", "sha3-512", "--no-replay"]).code == 0
+        std.test.assert_eq("hash", parse_json(read(cert))?.field_str("hash"), "sha3-512")
+        assert cli(["check", src.clone(), "--cert", cert.clone()]).code == 0
+    }
+}
+
+test "a weakened contract is caught even though it still proves" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-weak")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        replace_in(src, "ensures { r => r >= 0 && r == balance - charge(amount) }", "ensures { r => r >= 0 }")
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 1
+        assert r.out.contains("ledger.debit")
+        assert r.out.contains("contract changed")
+        // The weaker contract breaks `conserved`, which relied on the stronger one.
+        assert r.out.contains("ledger.conserved")
+    }
+}
+
+test "a body change with the same contract passes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-body")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        replace_in(src, "    amount + fee(amount)\n", "    fee(amount) + amount\n")
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 0
+        assert r.out.contains("body changed since certified, contract unchanged")
+    }
+}
+
+test "an edited trusted definition must be reviewed again" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-trusted")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        replace_in(src, "payer=", "PAYER=")
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 1
+        assert r.out.contains("trusted, and its source changed")
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--strict"]).code == 1
+    }
+}
+
+test "--strict forbids trusted definitions" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-strict")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        assert cli(["check", src.clone(), "--cert", cert.clone(), "--strict"]).code == 1
+    }
+}
+
+test "new and removed definitions are caught" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-newdef")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        let original = read(src)
+        replace_in(src, "/// What the payer is charged", "fn extra() -> u8 { 1u8 }\n\n/// What the payer is charged")
+        let r = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r.code == 1
+        assert r.out.contains("never certified")
+        write(src, original)
+        let data = parse_json(read(cert))?
+        let defs = data.get("defs") ?? jobj()
+        defs.set("ledger.ghost", defs.get("ledger.fee") ?? jobj())
+        data.set("defs", defs)
+        write(cert, data.pretty())
+        let r2 = cli(["check", src.clone(), "--cert", cert.clone()])
+        assert r2.code == 1
+        assert r2.out.contains("no longer exists")
+    }
+}
+
+test "certify refuses a program with refused definitions" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-refuse")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let cert = std.path.join(dir, "cert.json")
+        assert cli(["certify", "examples/traps.blood", "-o", cert.clone(), "--no-replay"]).code == 1
+        assert !(std.sys.Fs.exists(cert)?)
+    }
+}
+
+test "the gate runs the build only when the check passes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bp-gate")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let src = copy_ledger(dir)
+        let cert = std.path.join(dir, "cert.json")
+        let marker = std.path.join(dir, "built")
+        assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+        assert cli(["gate", src.clone(), "--cert", cert.clone(), "--", "sh", "-c", "echo ok > '$marker'"]).code == 0
+        assert std.sys.Fs.exists(marker)?
+        std.sys.Fs.remove(marker)?
+        replace_in(src, "(amount * 25 + 9999) / 10000", "(amount * 25) / 10000")
+        let r = cli(["gate", src.clone(), "--cert", cert.clone(), "--", "sh", "-c", "echo ok > '$marker'"])
+        assert r.code == 1
+        assert r.out.contains("Build refused")
+        assert !(std.sys.Fs.exists(marker)?)
+    }
+}
+
+test "prove exit codes" {
+    provide { std.sys.Host } {
+        assert cli(["prove", "examples/ledger.blood", "--no-replay"]).code == 0
+        assert cli(["prove", "examples/ledger.blood", "--strict", "--no-replay"]).code == 1
+        assert cli(["prove", "examples/requires_gap.blood", "--no-replay"]).code == 1
+        assert cli(["prove"]).code == 2
+        assert cli(["frobnicate"]).code == 2
+        let j = cli(["prove", "examples/requires_gap.blood", "--json"])
+        let data = parse_json(j.out)?
+        assert data.get("ok") is .Some(.Bool { v: false })
+    }
+}
+
+// ---- signatures --------------------------------------------------------------------
+
+test "keygen writes ML-DSA-65 with a private mode and never overwrites" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(no_passphrase()) } {
+            let t = std.test.TempDir.with_prefix("bp-keygen")?
+            let dir = t.path()
+            defer std.test.TempDir.close_quiet(move t)
+            let privk = std.path.join(dir, "k.key")
+            let pubk = std.path.join(dir, "k.pub")
+            let r = cli(["keygen", privk.clone(), pubk.clone()])
+            assert r.code == 0
+            assert r.out.contains("ML-DSA-65 key pair written")
+            let st = std.sys.Fs.stat(privk)?
+            std.test.assert_eq("mode", "${st.mode % 512u16}", "384")
+            let scratch = Scratch.open()?
+            let key = load_public(mut scratch, pubk)?
+            scratch.close()
+            std.test.assert_eq("alg", key.alg, "ML-DSA-65")
+            assert key.raw.len() == 1952
+            assert cli(["keygen", privk.clone(), pubk.clone()]).code == 1
+        }
+    }
+}
+
+test "a signed certificate checks with the trusted key; tampering and other keys do not" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(no_passphrase()) } {
+            let t = std.test.TempDir.with_prefix("bp-signed")?
+            let dir = t.path()
+            defer std.test.TempDir.close_quiet(move t)
+            let privk = std.path.join(dir, "k.key")
+            let pubk = std.path.join(dir, "k.pub")
+            assert cli(["keygen", privk.clone(), pubk.clone()]).code == 0
+            let src = copy_ledger(dir)
+            let cert = std.path.join(dir, "cert.json")
+            assert cli(["certify", src.clone(), "-o", cert.clone(), "--sign", privk.clone(), "--no-replay"]).code == 0
+            let data = parse_json(read(cert))?
+            let sig = data.get("signature") ?? jobj()
+            std.test.assert_eq("alg", sig.field_str("alg"), "ML-DSA-65")
+            std.test.assert_eq("context", sig.field_str("context"), "bloodproof-certificate/1")
+            let raw = std.enc.base64_decode_vec(std.bytes.of_str(sig.field_str("value")), std.enc.Base64.Standard)?
+            assert raw.len() == 3309
+            let ok = cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone()])
+            assert ok.code == 0
+            assert ok.out.contains("signature valid: ML-DSA-65")
+            assert cli(["verify-cert", "--cert", cert.clone(), "--trust", pubk.clone()]).code == 0
+            // Unsigned check still works, and says the signature was not verified.
+            let plain = cli(["check", src.clone(), "--cert", cert.clone()])
+            assert plain.code == 0
+            assert plain.out.contains("not verified")
+
+            // Tampering: weaken a recorded obligation after signing.
+            let text = read(cert)
+            write(cert, text.replace("\"status\": \"proved\"", "\"status\": \"refuted\""))
+            let bad = cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone()])
+            assert bad.code == 1
+            assert bad.out.contains("changed after signing")
+
+            // A regenerated, unsigned certificate is rejected when a key is required.
+            assert cli(["certify", src.clone(), "-o", cert.clone(), "--no-replay"]).code == 0
+            let unsigned = cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone()])
+            assert unsigned.code == 1
+            assert unsigned.out.contains("not signed")
+
+            // Signed by a key that is not trusted.
+            let other = std.path.join(dir, "o.key")
+            let other_pub = std.path.join(dir, "o.pub")
+            assert cli(["keygen", other.clone(), other_pub.clone()]).code == 0
+            assert cli(["certify", src.clone(), "-o", cert.clone(), "--sign", other.clone(), "--no-replay"]).code == 0
+            let foreign = cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone()])
+            assert foreign.code == 1
+            assert foreign.out.contains("not a trusted key")
+            assert cli(["check", src.clone(), "--cert", cert.clone(), "--trust", pubk.clone(), "--trust", other_pub.clone()]).code == 0
+
+            // The signature is bound to its context string.
+            let signed = parse_json(read(cert))?
+            let s2 = signed.get("signature") ?? jobj()
+            s2.set("context", jstr("something-else"))
+            signed.set("signature", s2)
+            let scratch = Scratch.open()?
+            let outcome = try {
+                let _ = verify_cert(mut scratch, signed, [other_pub.clone()])?
+                ""
+            } catch { SignatureError { message } => message.clone() }
+            scratch.close()
+            assert outcome.contains("context")
+        }
+    }
+}
+
+test "an encrypted key needs its passphrase" {
+    provide { std.sys.Host } {
+        let right = std.sys.EnvPatch.new().set(passphrase_env(), "correct horse")?
+        let t = std.test.TempDir.with_prefix("bp-enc")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let privk = std.path.join(dir, "e.key")
+        let pubk = std.path.join(dir, "e.pub")
+        provide { std.sys.Env.Overlay(right) } {
+            let r = cli(["keygen", privk.clone(), pubk.clone(), "--alg", "ML-DSA-87"])
+            assert r.code == 0
+            assert r.out.contains("encrypted with")
+            assert read(privk).contains("ENCRYPTED")
+            let scratch = Scratch.open()?
+            std.test.assert_eq("alg", public_of_private(mut scratch, privk)?.alg, "ML-DSA-87")
+            scratch.close()
+        }
+        let wrong = std.sys.EnvPatch.new().set(passphrase_env(), "wrong")?
+        provide { std.sys.Env.Overlay(wrong) } {
+            let scratch = Scratch.open()?
+            let outcome = try {
+                let _ = public_of_private(mut scratch, privk)?
+                ""
+            } catch { ToolError { message } => message.clone() }
+            scratch.close()
+            assert outcome.contains("cannot load the private key")
+        }
+    }
+}
+
+test "the committed example certificate verifies with the committed key" {
+    provide { std.sys.Host } {
+        let r = cli(["check", "examples/ledger.blood", "--cert", "examples/ledger.cert.json", "--trust", "examples/ledger.pub.pem"])
+        assert r.code == 0
+        assert r.out.contains("signature valid: ML-DSA-65")
+    }
+}
+
+test "SPKI parsing rejects what is not an ML-DSA key" {
+    let junk: Vec<u8> = [48u8, 3u8, 2u8, 1u8, 0u8]
+    let outcome = try {
+        let _ = parse_spki(junk)?
+        ""
+    } catch { ToolError { message } => message.clone() }
+    assert !outcome.is_empty()
+}
+
+test "canonical JSON sorts keys and escapes control characters" {
+    let j = jobj()
+    j.set("b", jstr("x\ny\u{1}"))
+    j.set("a", jnum(1u64))
+    std.test.assert_eq("canonical", j.canonical(), "{\"a\":1,\"b\":\"x\\ny\\u0001\"}")
+    std.test.assert_eq("pretty", j.pretty(), "{\n  \"b\": \"x\\ny\\u0001\",\n  \"a\": 1\n}")
+}

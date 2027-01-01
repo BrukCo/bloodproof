@@ -1,0 +1,171 @@
+// Small programs, one rule each.
+namespace bloodproof
+
+test "short-circuit guards the right side, and MIN / -1 is still possible" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(a: i64, b: i64) -> bool { b != 0 && a / b > 1 }\nfn g(a: i64, b: i64) -> bool { a / b > 1 && b != 0 }\n")
+        assert pr.verdict("t.f") == "refuted"
+        assert pr.verdict("t.g") == "refuted"
+    }
+}
+
+test "short-circuit with a signed guard" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(a: i64, b: i64) -> bool { b > 0 && a / b > 1 }\n")
+        assert pr.verdict("t.f") == "proved"
+    }
+}
+
+test "an early return is merged" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn clamp(x: u64) -> u64 ensures { r => r <= 100 } {\n    if x > 100 { return 100u64 }\n    x\n}\nfn wrong(x: u64) -> u64 ensures { r => r <= 100 } {\n    if x > 200 { return 100u64 }\n    x\n}\n")
+        assert pr.verdict("t.clamp") == "proved"
+        assert pr.verdict("t.wrong") == "refuted"
+        let r = pr.result("t.wrong")
+        let found = false
+        for ob in r.obligations {
+            if ob.status == "refuted" {
+                let x = ob.inputs[0]
+                if x is .Int { v } {
+                    assert v > big("100") && v <= big("200")
+                    found = true
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "assignment and shadowing" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(x: u8) -> u8 ensures { r => r == x } {\n    let y: u8 = x\n    if x > 10 {\n        let y: u8 = 0u8\n        y = y + 1\n    }\n    y\n}\nfn g(x: u8) -> u8 ensures { r => r <= 1 } {\n    let y: u8 = 0u8\n    if x > 10 { y += 1 }\n    y\n}\n")
+        assert pr.verdict("t.f") == "proved"
+        assert pr.verdict("t.g") == "proved"
+    }
+}
+
+test "an assert is an obligation, then a fact" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(x: u64) -> u64 requires x >= 10 {\n    assert x > 5\n    x - 6\n}\nfn g(x: u64) -> u64 {\n    assert x > 5\n    x - 6\n}\n")
+        assert pr.verdict("t.f") == "proved"
+        let kinds: Vec<str> = Vec.new()
+        for ob in pr.result("t.g").obligations { if ob.status == "refuted" { kinds.push(ob.kind.clone()) } }
+        std.test.assert_eq("refuted kinds", std.text.join(kinds, ","), "assertion")
+    }
+}
+
+test "calls are deterministic" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn k(x: u64) -> u64 { x }\nfn same(x: u64) -> bool ensures { r => r } { k(x) == k(x) }\n")
+        assert pr.verdict("t.same") == "proved"
+    }
+}
+
+test "a requires checks its own division" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(a: u64, b: u64) -> u64 requires a / b > 0 { a }\nfn g(a: u64, b: u64) -> u64 requires b > 0 && a / b > 0 { a }\n")
+        assert pr.verdict("t.f") == "refuted"
+        assert pr.verdict("t.g") == "proved"
+    }
+}
+
+test "a contract may not call back into itself" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(x: u64) -> u64 ensures { r => r == f(x) + 1 } { 0u64 }\n")
+        assert pr.verdict("t.f") == "unsupported"
+        assert pr.result("t.f").reason.contains("calls it back")
+    }
+}
+
+test "unsupported constructs are refused, not skipped" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nstruct P { x: u64 }\nfn s(x: str) -> u64 { 1u64 }\nfn l(n: u64) -> u64 {\n    for i in 0..n { }\n    0u64\n}\nfn b(x: u64) -> u64 { x & 1u64 }\ntype Percent = u64 where self <= 100\n/// proof: trusted checked by hand\nfn t(x: [u8]) -> u64 { 1u64 }\nfn u() -> u64 { missing(1u64) }\nfn ok() -> u64 { 1u64 }\n")
+        // Structs carry no code.
+        std.test.assert_eq("names", std.text.join(pr.names(), ","), "t.s,t.l,t.b,t.Percent,t.t,t.u,t.ok")
+        for name in ["t.s", "t.l", "t.b", "t.Percent", "t.u"] { std.test.assert_eq(name, pr.verdict(name), "unsupported") }
+        assert pr.verdict("t.t") == "trusted"
+        std.test.assert_eq("reason", pr.result("t.t").reason, "checked by hand")
+        assert pr.verdict("t.ok") == "proved"
+    }
+}
+
+test "callers of an unsupported body still use its contract" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn opaque(n: u64) -> u64 ensures { r => r > 0 } {\n    for i in 0..n { }\n    1u64\n}\nfn user(n: u64) -> u64 { 10u64 / opaque(n) }\n")
+        assert pr.verdict("t.opaque") == "unsupported"
+        assert pr.verdict("t.user") == "proved"
+    }
+}
+
+test "literals must fit and be typed" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f() -> u8 { 300u8 }\nfn g() -> bool { 1 == 1 }\n")
+        assert pr.verdict("t.f") == "unsupported"
+        assert pr.verdict("t.g") == "unsupported"
+    }
+}
+
+test "wrap mode still traps on division" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\n@overflow(wrap)\nfn f(a: i8, b: i8) -> i8 { a * b + a / b }\n")
+        let kinds: Vec<str> = Vec.new()
+        for ob in pr.result("t.f").obligations {
+            if ob.status == "refuted" && !kinds.contains(ob.kind) { kinds.push(ob.kind.clone()) }
+        }
+        kinds.sort()
+        std.test.assert_eq("kinds", std.text.join(kinds, ","), "division_by_zero,overflow")
+    }
+}
+
+test "a narrowing conversion must keep the value" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn f(x: u64) -> u8 { x.to_u8() }\nfn g(x: u64) -> u8 { if x > 255 { 255u8 } else { x.to_u8() } }\n")
+        assert pr.verdict("t.f") == "refuted"
+        assert pr.verdict("t.g") == "proved"
+    }
+}
+
+test "mutual recursion needs both measures" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\n/// proof: decreases n\nfn a(n: u64) -> u64 { if n == 0 { 0u64 } else { b(n - 1) } }\nfn b(n: u64) -> u64 { if n == 0 { 0u64 } else { a(n - 1) } }\n")
+        assert pr.verdict("t.a") == "unproved"
+        assert pr.verdict("t.b") == "unproved"
+    }
+}
+
+test "an unknown proof annotation is an error" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\n/// proof: lemma foo\nfn f() -> u64 { 1u64 }\n")
+        assert pr.verdict("t.f") == "unsupported"
+        assert pr.result("t.f").reason.contains("unknown proof annotation")
+    }
+}
+
+test "else-if chains and signed remainder" {
+    provide { std.sys.Host } {
+        let pr = prove_text("namespace t\nfn sign(x: i64) -> i64 ensures { r => r >= -1 && r <= 1 } {\n    if x > 0 { 1i64 } else if x < 0 { -1i64 } else { 0i64 }\n}\nfn rem(a: i64) -> i64 ensures { r => r > -7 && r < 7 } { a % 7i64 }\n")
+        assert pr.verdict("t.sign") == "proved"
+        assert pr.verdict("t.rem") == "proved"
+    }
+}
+
+test "lexer: ranges are not floats, docs are kept" {
+    let toks = lex("/// proof: trusted x\nfn f() { 0..n }\n") catch { _ => Vec.new() }
+    assert toks[0].kind == Kind.Doc
+    std.test.assert_eq("doc", toks[0].text, "proof: trusted x")
+    let kinds: Vec<str> = Vec.new()
+    for t in toks { kinds.push(kind_name(t.kind)) }
+    std.test.assert_eq("kinds", std.text.join(kinds, " "), "doc ident ident op op op int op ident op eof")
+}
+
+test "render hugs call parentheses only" {
+    let toks = lex("r == (if(a) { f(x) } else { 0u64 })") catch { _ => Vec.new() }
+    std.test.assert_eq("render", render(toks.slice(0, toks.len() - 1)), "r == (if (a) { f(x) } else { 0u64 })")
+}
+
+test "wrap_value is two's complement" {
+    std.test.assert_eq("u8", "${wrap_value(big("-1"), "u8")}", "255")
+    std.test.assert_eq("i8", "${wrap_value(big("200"), "i8")}", "-56")
+    std.test.assert_eq("u64", "${wrap_value(big("-1"), "u64")}", "18446744073709551615")
+    std.test.assert_eq("i64", "${wrap_value(big("9223372036854775808"), "i64")}", "-9223372036854775808")
+}

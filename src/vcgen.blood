@@ -1,0 +1,878 @@
+// Verification: turn each definition into proof obligations and discharge
+// them with Z3.
+//
+// The method is the one Rattle uses for its contracts: modular verification.
+// Each function is proved on its own, against the contracts (not the bodies)
+// of the functions it calls:
+//
+// * its `ensures` holds for every input that satisfies its `requires`;
+// * no operation can trap: integer overflow, division by zero, signed
+//   `MIN / -1`;
+// * no integer conversion wraps silently (Blood wraps them without a trap);
+// * every call satisfies the callee's `requires`, for every input, not only
+//   for literal arguments (Blood's own checker stops there);
+// * every `assert` holds;
+// * every recursive call decreases a `/// proof: decreases` measure that
+//   stays non-negative, so recursion ends. Without this a function could
+//   "prove" any `ensures` by calling itself.
+//
+// Integers are mathematical integers with range constraints, which is exact
+// for trapping arithmetic and modelled with modular reduction under
+// `@overflow(wrap)`. Calls are uninterpreted functions, so the same call with
+// the same arguments gives the same result.
+//
+// Symbolic execution merges both branches of every `if`, and tracks an early
+// `return` with a "returned" flag. Every intermediate value gets its own SMT
+// constant, defined by an equation, so formulas stay linear in the size of the
+// code.
+namespace bloodproof
+
+pub struct ModelError {
+    message: str
+}
+
+priv fn model_err(message: str, line: u64, col: u64) -> ModelError {
+    ModelError { message: "$message at $line:$col" }
+}
+
+pub struct Val {
+    term: str
+    ty: str
+}
+
+priv fn unit_val() -> Val { Val { term: "", ty: "unit" } }
+
+pub struct Pair {
+    key: str
+    value: str
+}
+
+pub struct Obligation {
+    kind: str
+    message: str
+    line: u64
+    col: u64
+    guard: str
+    cond: str
+    assume_pre: bool
+    /// Refuted because an annotation is missing.
+    missing: bool
+    /// proved | refuted | unknown | pending
+    status: str
+    counterexample: Vec<Pair>
+    /// The counterexample's parameter values, in parameter order.
+    inputs: Vec<IVal>
+}
+
+pub struct DefResult {
+    di: u64
+    /// proved | refuted | unproved | unknown | unsupported | trusted
+    verdict: str
+    obligations: Vec<Obligation>
+    reason: str
+    callees: Vec<str>
+}
+
+pub fn DefResult.ok(r: DefResult) -> bool { r.verdict == "proved" || r.verdict == "trusted" }
+
+// ---- the program --------------------------------------------------------------
+
+pub struct Program {
+    defs: Vec<Def>
+    index: Map<str, u64>
+    edges: Vec<Vec<u64>>
+    scc: Vec<u64>
+}
+
+pub fn Program.new(move modules: Vec<Module>) -> Program {
+    let defs: Vec<Def> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    for m in move modules {
+        for d in move m.defs {
+            let dd = d
+            if index.contains(dd.qualname) {
+                if dd.unsupported.is_none() { dd.unsupported = .Some("duplicate definition of ${dd.qualname}") }
+                dd.qualname = "${dd.qualname}#${dd.line}"
+            }
+            index.insert(dd.qualname.clone(), defs.len())
+            defs.push(dd)
+        }
+    }
+    let p = Program { defs, index, edges: Vec.new(), scc: Vec.new() }
+    let edges: Vec<Vec<u64>> = Vec.new()
+    for k in 0..p.defs.len() { edges.push(p.calls_of(k)) }
+    p.edges = edges
+    p.scc = tarjan(p.edges)
+    p
+}
+
+pub fn Program.resolve(p: Program, path: [str], ns: str) -> Option<u64> {
+    let name = std.text.join(path.to_vec(), ".")
+    if !ns.is_empty() {
+        if p.index.lookup("$ns.$name") is .Some(k) { return .Some(k) }
+    }
+    p.index.lookup(name)
+}
+
+pub fn Program.recursive_with(p: Program, a: u64, b: u64) -> bool { p.scc[a] == p.scc[b] }
+
+pub fn Program.find(p: Program, qualname: str) -> Option<u64> { p.index.lookup(qualname) }
+
+priv fn push_unique(mut v: Vec<u64>, x: u64) { if !v.contains(x) { v.push(x) } }
+
+priv fn Program.walk_expr(p: Program, ns: str, e: Expr, mut found: Vec<u64>) {
+    match e {
+        .IntLit { .. } => (),
+        .BoolLit { .. } => (),
+        .Name { .. } => (),
+        .Unary { operand, .. } => p.walk_expr(ns, operand, mut found),
+        .Binary { left, right, .. } => {
+            p.walk_expr(ns, left, mut found)
+            p.walk_expr(ns, right, mut found)
+        }
+        .If { cond, then, else_, .. } => {
+            p.walk_expr(ns, cond, mut found)
+            p.walk_block(ns, then, mut found)
+            if else_ is .Some(b) { p.walk_block(ns, b, mut found) }
+        }
+        .Call { path, args, .. } => {
+            if p.resolve(path, ns) is .Some(k) { push_unique(mut found, k) }
+            for a in args { p.walk_expr(ns, a, mut found) }
+        }
+        .Method { receiver, args, .. } => {
+            p.walk_expr(ns, receiver, mut found)
+            for a in args { p.walk_expr(ns, a, mut found) }
+        }
+    }
+}
+
+priv fn Program.walk_block(p: Program, ns: str, b: Block, mut found: Vec<u64>) {
+    for s in b.stmts {
+        match s {
+            .Let { value, .. } => p.walk_expr(ns, value, mut found),
+            .Assign { value, .. } => p.walk_expr(ns, value, mut found),
+            .Assert { cond, .. } => p.walk_expr(ns, cond, mut found),
+            .Return { value, .. } => { if value is .Some(v) { p.walk_expr(ns, v, mut found) } }
+            .ExprStmt { expr, .. } => p.walk_expr(ns, expr, mut found),
+        }
+    }
+    if b.tail is .Some(t) { p.walk_expr(ns, t, mut found) }
+}
+
+pub fn Program.calls_of(p: Program, k: u64) -> Vec<u64> {
+    let d = p.defs[k]
+    let found: Vec<u64> = Vec.new()
+    if d.body is .Some(b) { p.walk_block(d.ns, b, mut found) }
+    if d.pre is .Some(c) { p.walk_expr(d.ns, c.expr, mut found) }
+    if d.post is .Some(e) { p.walk_expr(d.ns, e.contract.expr, mut found) }
+    if d.measure is .Some(c) { p.walk_expr(d.ns, c.expr, mut found) }
+    found
+}
+
+/// Qualified names of what `k` calls, sorted.
+pub fn Program.callees(p: Program, k: u64) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for c in p.edges[k] { names.push(p.defs[c].qualname.clone()) }
+    names.sort()
+    names
+}
+
+priv struct Tarjan {
+    index: Vec<u64>
+    low: Vec<u64>
+    on: Vec<bool>
+    seen: Vec<bool>
+    stack: Vec<u64>
+    comp: Vec<u64>
+    counter: u64
+    comps: u64
+}
+
+priv fn strong(edges: [Vec<u64>], v: u64, mut t: Tarjan) {
+    t.index[v] = t.counter
+    t.low[v] = t.counter
+    t.seen[v] = true
+    t.counter = t.counter + 1
+    t.stack.push(v)
+    t.on[v] = true
+    for w in edges[v] {
+        if !t.seen[w] {
+            strong(edges, w, mut t)
+            t.low[v] = std.num.min(t.low[v], t.low[w])
+        } else if t.on[w] {
+            t.low[v] = std.num.min(t.low[v], t.index[w])
+        }
+    }
+    if t.low[v] == t.index[v] {
+        loop {
+            let w = t.stack.pop() catch { _ => v }
+            t.on[w] = false
+            t.comp[w] = t.comps
+            if w == v { break }
+        }
+        t.comps = t.comps + 1
+    }
+}
+
+/// Strongly connected components of the call graph: a component number per definition.
+pub fn tarjan(edges: [Vec<u64>]) -> Vec<u64> {
+    let n = edges.len()
+    let t = Tarjan {
+        index: Vec.filled(n, 0u64),
+        low: Vec.filled(n, 0u64),
+        on: Vec.filled(n, false),
+        seen: Vec.filled(n, false),
+        stack: Vec.new(),
+        comp: Vec.filled(n, 0u64),
+        counter: 0u64,
+        comps: 0u64,
+    }
+    for v in 0..n { if !t.seen[v] { strong(edges, v, mut t) } }
+    t.comp
+}
+
+// ---- symbolic state -------------------------------------------------------------
+
+pub struct State {
+    scopes: Vec<Map<str, Val>>
+    pc: str
+    ret: str
+    ret_val: Option<str>
+}
+
+priv fn top_state(move scopes: Vec<Map<str, Val>>) -> State {
+    State { scopes, pc: "true", ret: "false", ret_val: .None }
+}
+
+pub fn State.lookup(st: State, name: str) -> Option<Val> {
+    let n = st.scopes.len()
+    for k in 0..n {
+        if st.scopes[n - 1 - k].lookup(name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+pub fn State.active(st: State) -> str { mk_and(st.pc, mk_not(st.ret)) }
+
+pub struct CallRec {
+    callee: u64
+    args: Vec<str>
+    result: str
+    req: str
+}
+
+pub struct ParamVal {
+    name: str
+    term: str
+    ty: str
+}
+
+pub struct FnVerifier {
+    di: u64
+    qualname: str
+    name: str
+    ns: str
+    wrap: bool
+    ret: str
+    obligations: Vec<Obligation>
+    decls: Vec<str>
+    facts: Vec<str>
+    pre_facts: Vec<str>
+    funs: Vec<u64>
+    calls: Vec<CallRec>
+    record: bool
+    assume_pre: bool
+    params: Vec<ParamVal>
+    measure: Option<str>
+    in_contract_of: Option<u64>
+    fresh: u64
+}
+
+pub fn FnVerifier.new(p: Program, di: u64) -> FnVerifier {
+    let d = p.defs[di]
+    FnVerifier {
+        di,
+        qualname: d.qualname.clone(),
+        name: d.name.clone(),
+        ns: d.ns.clone(),
+        wrap: d.wrap,
+        ret: d.ret.clone(),
+        obligations: Vec.new(),
+        decls: Vec.new(),
+        facts: Vec.new(),
+        pre_facts: Vec.new(),
+        funs: Vec.new(),
+        calls: Vec.new(),
+        record: true,
+        assume_pre: true,
+        params: Vec.new(),
+        measure: .None,
+        in_contract_of: .None,
+        fresh: 0u64,
+    }
+}
+
+// ---- obligations ------------------------------------------------------------------
+
+priv fn FnVerifier.oblige(mut v: FnVerifier, kind: str, message: str, line: u64, col: u64, guard: str, cond: str, missing: bool) {
+    if v.record {
+        v.obligations.push(Obligation {
+            kind: kind.clone(),
+            message: message.clone(),
+            line,
+            col,
+            guard: guard.clone(),
+            cond: cond.clone(),
+            assume_pre: v.assume_pre,
+            missing,
+            status: "pending",
+            counterexample: Vec.new(),
+            inputs: Vec.new(),
+        })
+    }
+}
+
+/// A new SMT constant equal to `term`.
+priv fn FnVerifier.define(mut v: FnVerifier, prefix: str, term: str, sort: str) -> str {
+    v.fresh = v.fresh + 1
+    let name = "|$prefix:${v.fresh}|"
+    v.decls.push("(declare-const $name $sort)")
+    v.facts.push("(= $name $term)")
+    name
+}
+
+/// `term` itself when it is already small, else a constant defined as it.
+priv fn FnVerifier.bind(mut v: FnVerifier, term: str, sort: str) -> str {
+    if term.len() <= 24 && !term.contains("(") { term.clone() } else { v.define("t", term, sort) }
+}
+
+// ---- entry point --------------------------------------------------------------------
+
+pub fn FnVerifier.build(mut v: FnVerifier, p: Program) fails { ModelError } {
+    let d = p.defs[v.di]
+    let scope: Map<str, Val> = Map.new()
+    for prm in d.params {
+        let term = "|v:${prm.name}|"
+        v.decls.push("(declare-const $term ${sort_of(prm.ty)})")
+        if is_int(prm.ty) { v.facts.push(in_range(term, prm.ty)) }
+        v.params.push(ParamVal { name: prm.name.clone(), term: term.clone(), ty: prm.ty.clone() })
+        scope.insert(prm.name.clone(), Val { term, ty: prm.ty.clone() })
+    }
+
+    let pre = "true"
+    if d.pre is .Some(c) {
+        v.assume_pre = false
+        v.in_contract_of = .Some(v.di)
+        let st = top_state([scope.clone()])
+        let pv = v.eval(p, c.expr, mut st, "bool")?
+        v.in_contract_of = .None
+        v.assume_pre = true
+        if pv.ty != "bool" { fail model_err("`requires` must be a bool", c.expr.line(), c.expr.col()) }
+        pre = pv.term
+    }
+    v.pre_facts.push(pre)
+
+    if d.measure is .Some(c) {
+        v.in_contract_of = .Some(v.di)
+        let st = top_state([scope.clone()])
+        let mv = v.eval(p, c.expr, mut st, "")?
+        v.in_contract_of = .None
+        if !is_int(mv.ty) { fail model_err("a `decreases` measure must be an integer", c.expr.line(), c.expr.col()) }
+        v.measure = .Some(mv.term)
+    }
+
+    let .Some(body) = d.body else { fail ModelError { message: "no body" } }
+    let st = top_state([scope.clone()])
+    let expected = if d.ret != "unit" { d.ret.clone() } else { "" }
+    let tail = v.exec_block(p, body, mut st, expected)?
+    let result = ""
+    if d.ret != "unit" {
+        if tail.ty != "unit" && tail.ty != d.ret {
+            fail model_err("the body returns ${tail.ty}, the signature says ${d.ret}", body.line, body.col)
+        }
+        if tail.ty == "unit" && st.ret_val.is_none() { fail model_err("the body produces no value", body.line, body.col) }
+        result = if st.ret_val is .Some(rv) {
+            if tail.ty == "unit" { rv.clone() } else { mk_ite(st.ret, rv, tail.term) }
+        } else { tail.term.clone() }
+    }
+
+    if d.post is .Some(e) {
+        if d.ret == "unit" { fail model_err("`ensures` on a function with no result", e.contract.expr.line(), e.contract.expr.col()) }
+        let bound = v.bind(result, sort_of(d.ret))
+        let inner: Map<str, Val> = Map.new()
+        inner.insert(e.binder.clone(), Val { term: bound, ty: d.ret.clone() })
+        let st2 = top_state([scope.clone(), inner])
+        v.in_contract_of = .Some(v.di)
+        let post = v.eval(p, e.contract.expr, mut st2, "bool")?
+        v.in_contract_of = .None
+        v.oblige("postcondition", "ensures { ${e.binder} => ${e.contract.text} }", e.contract.expr.line(), e.contract.expr.col(), "true", post.term, false)
+    }
+}
+
+// ---- statements -----------------------------------------------------------------------
+
+pub fn FnVerifier.exec_block(mut v: FnVerifier, p: Program, b: Block, mut st: State, expected: str) -> Val fails { ModelError } {
+    st.scopes.push(Map.new())
+    for s in b.stmts { v.exec_stmt(p, s, mut st)? }
+    let out = if b.tail is .Some(t) { v.eval(p, t, mut st, expected)? } else { unit_val() }
+    let _ = st.scopes.pop() catch { _ => Map.new<str, Val>() }
+    out
+}
+
+priv fn FnVerifier.exec_stmt(mut v: FnVerifier, p: Program, s: Stmt, mut st: State) fails { ModelError } {
+    match s {
+        .Let { line, col, name, ty, value } => {
+            let x = v.eval(p, value, mut st, ty)?
+            if x.ty == "unit" { fail model_err("`let` of a value with no type", line, col) }
+            if !ty.is_empty() && x.ty != ty { fail model_err("`let $name: $ty` is given a ${x.ty}", line, col) }
+            let bound = v.bind(x.term, sort_of(x.ty))
+            let last = st.scopes.len() - 1
+            st.scopes[last].insert(name.clone(), Val { term: bound, ty: x.ty.clone() })
+        }
+        .Assign { line, col, name, value } => {
+            let n = st.scopes.len()
+            for k in 0..n {
+                let i = n - 1 - k
+                if st.scopes[i].lookup(name) is .Some(old) {
+                    if i == 0 { fail model_err("assignment to parameter `$name`", line, col) }
+                    let x = v.eval(p, value, mut st, old.ty)?
+                    if x.ty != old.ty { fail model_err("`$name` is a ${old.ty}, assigned a ${x.ty}", line, col) }
+                    let bound = v.bind(x.term, sort_of(x.ty))
+                    st.scopes[i].insert(name.clone(), Val { term: bound, ty: x.ty.clone() })
+                    return
+                }
+            }
+            fail model_err("assignment to unknown name `$name`", line, col)
+        }
+        .Assert { line, col, cond } => {
+            let x = v.eval(p, cond, mut st, "bool")?
+            if x.ty != "bool" { fail model_err("`assert` needs a bool", line, col) }
+            v.oblige("assertion", "assert", line, col, st.active(), x.term, false)
+            st.pc = v.bind(mk_and(st.pc, x.term), "Bool")
+        }
+        .Return { line, col, value } => {
+            if value is .Some(e) {
+                let x = v.eval(p, e, mut st, v.ret)?
+                if x.ty != v.ret { fail model_err("returns ${x.ty}, the signature says ${v.ret}", line, col) }
+                let next = if st.ret_val is .Some(old) { mk_ite(st.active(), x.term, old) } else { x.term.clone() }
+                st.ret_val = .Some(v.bind(next, sort_of(v.ret)))
+            } else if v.ret != "unit" {
+                fail model_err("`return` without a value", line, col)
+            }
+            st.ret = v.bind(mk_or(st.ret, st.pc), "Bool")
+        }
+        .ExprStmt { expr, .. } => { let _ = v.eval(p, expr, mut st, "")? }
+    }
+}
+
+// ---- expressions ------------------------------------------------------------------------
+
+pub fn FnVerifier.eval(mut v: FnVerifier, p: Program, e: Expr, mut st: State, expected: str) -> Val fails { ModelError } {
+    match e {
+        .IntLit { line, col, value, suffix } => {
+            let ty = if !suffix.is_empty() { suffix.clone() } else if is_int(expected) { expected.clone() } else {
+                fail model_err("integer literal without a type (write a suffix such as `5u64`)", line, col)
+            }
+            if value < lo_of(ty) || value > hi_of(ty) { fail model_err("literal $value does not fit $ty", line, col) }
+            Val { term: smt_int(value), ty }
+        }
+        .BoolLit { value, .. } => Val { term: if value { "true" } else { "false" }, ty: "bool" },
+        .Name { line, col, path } => {
+            if path.len() == 1 {
+                let .Some(x) = st.lookup(path[0]) else { fail model_err("unknown name `${path[0]}`", line, col) }
+                return x
+            }
+            if path.len() == 3 && path[0] == "std" && is_int(path[1]) && (path[2] == "MAX" || path[2] == "MIN") {
+                let text = if path[2] == "MAX" { hi_text(path[1]) } else { lo_text(path[1]) }
+                return Val { term: smt_int_text(text), ty: path[1].clone() }
+            }
+            fail model_err("name `${std.text.join(path.clone(), ".")}`", line, col)
+        }
+        .Unary { line, col, op, operand } => {
+            if op == "!" {
+                let x = v.eval(p, operand, mut st, "bool")?
+                if x.ty != "bool" { fail model_err("`!` needs a bool", line, col) }
+                return Val { term: mk_not(x.term), ty: "bool" }
+            }
+            let x = v.eval(p, operand, mut st, expected)?
+            if !is_int(x.ty) { fail model_err("unary `-` needs an integer", line, col) }
+            let r = v.arith_result("(- ${x.term})", x.ty, line, col, st, "-x")
+            Val { term: r, ty: x.ty.clone() }
+        }
+        .Binary { line, col, op, left, right } => v.binary(p, line, col, op, left, right, mut st, expected)?,
+        .If { line, col, cond, then, else_ } => v.if_expr(p, line, col, cond, then, else_, mut st, expected)?,
+        .Call { line, col, path, args } => {
+            if path.len() == 2 && st.lookup(path[0]).is_some() {
+                let recv = Expr.Name { line, col, path: [path[0].clone()] }
+                return v.convert(p, line, col, recv, path[1], args, mut st)?
+            }
+            v.call(p, line, col, path, args, mut st)?
+        }
+        .Method { line, col, receiver, name, args } => v.convert(p, line, col, receiver, name, args, mut st)?,
+    }
+}
+
+priv fn FnVerifier.arith_result(mut v: FnVerifier, term: str, ty: str, line: u64, col: u64, st: State, what: str) -> str {
+    if v.wrap { return v.bind(wrap_term(term, ty), "Int") }
+    let t = v.bind(term, "Int")
+    v.oblige("overflow", "`$what` stays within $ty", line, col, st.active(), in_range(t, ty), false)
+    t
+}
+
+priv fn is_arith(op: str) -> bool { op == "+" || op == "-" || op == "*" || op == "/" || op == "%" }
+
+priv fn is_order(op: str) -> bool { op == "<" || op == "<=" || op == ">" || op == ">=" }
+
+priv fn FnVerifier.binary(mut v: FnVerifier, p: Program, line: u64, col: u64, op: str, left: Expr, right: Expr, mut st: State, expected: str) -> Val fails { ModelError } {
+    if op == "&&" || op == "||" {
+        let lv = v.eval(p, left, mut st, "bool")?
+        let saved = st.pc.clone()
+        st.pc = if op == "&&" { v.bind(mk_and(saved, lv.term), "Bool") } else { v.bind(mk_and(saved, mk_not(lv.term)), "Bool") }
+        let rv = v.eval(p, right, mut st, "bool")?
+        st.pc = saved
+        if lv.ty != "bool" || rv.ty != "bool" { fail model_err("`$op` needs bools", line, col) }
+        let term = if op == "&&" { mk_and(lv.term, rv.term) } else { mk_or(lv.term, rv.term) }
+        return Val { term, ty: "bool" }
+    }
+    let want = if is_arith(op) { expected.clone() } else { "" }
+    let lv = unit_val()
+    let rv = unit_val()
+    if is_untyped(left) && !is_untyped(right) {
+        rv = v.eval(p, right, mut st, want)?
+        lv = v.eval(p, left, mut st, rv.ty)?
+    } else {
+        lv = v.eval(p, left, mut st, want)?
+        rv = v.eval(p, right, mut st, lv.ty)?
+    }
+    if lv.ty != rv.ty { fail model_err("`$op` between ${lv.ty} and ${rv.ty}", line, col) }
+    let ty = lv.ty.clone()
+    if op == "==" || op == "!=" {
+        if !is_int(ty) && ty != "bool" { fail model_err("`$op` on $ty", line, col) }
+        let eq = "(= ${lv.term} ${rv.term})"
+        return Val { term: if op == "==" { eq } else { mk_not(eq) }, ty: "bool" }
+    }
+    if !is_int(ty) { fail model_err("`$op` needs integers", line, col) }
+    if is_order(op) { return Val { term: "($op ${lv.term} ${rv.term})", ty: "bool" } }
+    if op == "+" || op == "-" || op == "*" {
+        let r = v.arith_result("($op ${lv.term} ${rv.term})", ty, line, col, st, op)
+        return Val { term: r, ty }
+    }
+    // `/` and `%` trap on zero and on signed MIN / -1 even under @overflow(wrap).
+    let a = v.bind(lv.term, "Int")
+    let b = v.bind(rv.term, "Int")
+    v.oblige("division_by_zero", "divisor of `$op` is not zero", line, col, st.active(), "(not (= $b 0))", false)
+    if is_signed(ty) {
+        v.oblige("overflow", "`$op` is not $ty MIN by -1", line, col, st.active(), "(not (and (= $a ${smt_int_text(lo_text(ty))}) (= $b (- 1))))", false)
+    }
+    let q = v.tdiv(a, b, ty)
+    let term = if op == "/" { q } else if is_signed(ty) { "(- $a (* $b $q))" } else { "(mod $a $b)" }
+    Val { term: v.bind(term, "Int"), ty }
+}
+
+/// Blood's division truncates toward zero (checked against the Blood compiler).
+priv fn FnVerifier.tdiv(mut v: FnVerifier, a: str, b: str, ty: str) -> str {
+    if !is_signed(ty) { return "(div $a $b)" }
+    let q = v.bind("(div (ite (>= $a 0) $a (- $a)) (ite (>= $b 0) $b (- $b)))", "Int")
+    v.bind("(ite (= (>= $a 0) (>= $b 0)) $q (- $q))", "Int")
+}
+
+priv fn FnVerifier.if_expr(mut v: FnVerifier, p: Program, line: u64, col: u64, cond: Expr, then: Block, else_: Option<Block>, mut st: State, expected: str) -> Val fails { ModelError } {
+    let cv = v.eval(p, cond, mut st, "bool")?
+    if cv.ty != "bool" { fail model_err("`if` needs a bool condition", cond.line(), cond.col()) }
+    let c = v.bind(cv.term, "Bool")
+    let s1 = st.clone()
+    s1.pc = v.bind(mk_and(st.pc, c), "Bool")
+    let v1 = v.exec_block(p, then, mut s1, expected)?
+    let s2 = st.clone()
+    s2.pc = v.bind(mk_and(st.pc, mk_not(c)), "Bool")
+    let v2 = if else_ is .Some(b) { v.exec_block(p, b, mut s2, expected)? } else { unit_val() }
+    for i in 0..st.scopes.len() {
+        let names = st.scopes[i].keys_view().to_vec()
+        for name in names {
+            let .Some(a) = s1.scopes[i].lookup(name) else { continue }
+            let .Some(b) = s2.scopes[i].lookup(name) else { continue }
+            let merged = if a.term == b.term { a.term.clone() } else { v.bind(mk_ite(c, a.term, b.term), sort_of(a.ty)) }
+            st.scopes[i].insert(name.clone(), Val { term: merged, ty: a.ty.clone() })
+        }
+    }
+    st.ret = v.bind(mk_ite(c, s1.ret, s2.ret), "Bool")
+    st.ret_val = if s1.ret_val is .Some(r1) {
+        if s2.ret_val is .Some(r2) { .Some(v.bind(mk_ite(c, r1, r2), sort_of(v.ret))) } else { .Some(r1.clone()) }
+    } else { s2.ret_val.clone() }
+    if v1.ty == "unit" && v2.ty == "unit" { return unit_val() }
+    // A branch that returns early has no value.
+    if v1.ty == "unit" { return v2 }
+    if v2.ty == "unit" { return v1 }
+    if v1.ty != v2.ty { fail model_err("`if` branches give ${v1.ty} and ${v2.ty}", line, col) }
+    Val { term: v.bind(mk_ite(c, v1.term, v2.term), sort_of(v1.ty)), ty: v1.ty.clone() }
+}
+
+priv fn FnVerifier.convert(mut v: FnVerifier, p: Program, line: u64, col: u64, receiver: Expr, name: str, args: [Expr], mut st: State) -> Val fails { ModelError } {
+    let target = if name.starts_with("to_") { name[3..name.len()].clone() } else { "" }
+    if !is_int(target) || !args.is_empty() { fail model_err("method `.$name()`", line, col) }
+    let x = v.eval(p, receiver, mut st, "")?
+    if !is_int(x.ty) { fail model_err("`$name` on ${x.ty}", line, col) }
+    if target == x.ty { return x }
+    let t = v.bind(x.term, "Int")
+    v.oblige("lossless_conversion", "`${x.ty}` to `$target` keeps the value (Blood wraps conversions silently)", line, col, st.active(), in_range(t, target), false)
+    Val { term: v.bind(wrap_term(t, target), "Int"), ty: target }
+}
+
+priv fn FnVerifier.declare_fun(mut v: FnVerifier, p: Program, ci: u64) -> str {
+    let cd = p.defs[ci]
+    let sym = "|fn:${cd.qualname}|"
+    if !v.funs.contains(ci) {
+        v.funs.push(ci)
+        if cd.params.is_empty() {
+            v.decls.push("(declare-const $sym ${sort_of(cd.ret)})")
+        } else {
+            let doms: Vec<str> = Vec.new()
+            for prm in cd.params { doms.push(sort_of(prm.ty)) }
+            v.decls.push("(declare-fun $sym (${std.text.join(doms, " ")}) ${sort_of(cd.ret)})")
+        }
+    }
+    sym
+}
+
+priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path: [str], args: [Expr], mut st: State) -> Val fails { ModelError } {
+    let name = std.text.join(path.to_vec(), ".")
+    let .Some(ci) = p.resolve(path, v.ns) else { fail model_err("call to `$name`, which is not defined in the files given", line, col) }
+    let cd = p.defs[ci]
+    if cd.kind != "fn" || cd.unsupported_signature.is_some() {
+        fail model_err("call to `$name`, whose signature BloodProof cannot model", line, col)
+    }
+    if v.in_contract_of is .Some(owner) {
+        if p.recursive_with(owner, ci) {
+            fail model_err("the contract of `${p.defs[owner].qualname}` calls `$name`, which calls it back", line, col)
+        }
+    }
+    if args.len() != cd.params.len() {
+        fail model_err("`$name` takes ${cd.params.len()} argument(s), given ${args.len()}", line, col)
+    }
+    let atoms: Vec<str> = Vec.new()
+    let arg_env: Map<str, Val> = Map.new()
+    for k in 0..args.len() {
+        let prm = cd.params[k]
+        let x = v.eval(p, args[k], mut st, prm.ty)?
+        if x.ty != prm.ty {
+            fail model_err("argument `${prm.name}` of `$name` is a ${prm.ty}, given a ${x.ty}", args[k].line(), args[k].col())
+        }
+        let a = v.define("a", x.term, sort_of(prm.ty))
+        atoms.push(a.clone())
+        arg_env.insert(prm.name.clone(), Val { term: a, ty: prm.ty.clone() })
+    }
+
+    let req = "true"
+    if cd.pre is .Some(c) {
+        let saved = v.record
+        v.record = false
+        let st2 = top_state([arg_env.clone()])
+        let rv = v.eval(p, c.expr, mut st2, "bool")?
+        v.record = saved
+        req = rv.term
+        v.oblige("precondition", "`${cd.qualname}` requires ${c.text}", line, col, st.active(), req, false)
+    }
+
+    if v.record && p.recursive_with(v.di, ci) {
+        if v.measure is .Some(m0) {
+            if cd.measure is .Some(cm) {
+                v.record = false
+                let st2 = top_state([arg_env.clone()])
+                let mv = v.eval(p, cm.expr, mut st2, "")?
+                v.record = true
+                v.oblige("termination", "recursive call to `${cd.qualname}` decreases `${cm.text}` and keeps it >= 0", line, col, st.active(), "(and (>= ${mv.term} 0) (< ${mv.term} $m0))", false)
+            } else {
+                v.oblige("termination", "recursive call to `${cd.qualname}` ends: add `/// proof: decreases <expr>` to `${cd.name}`", line, col, st.active(), "false", true)
+            }
+        } else {
+            v.oblige("termination", "recursive call to `${cd.qualname}` ends: add `/// proof: decreases <expr>` to `${v.name}`", line, col, st.active(), "false", true)
+        }
+    }
+
+    if cd.ret == "unit" { return unit_val() }
+    let sym = v.declare_fun(p, ci)
+    let app = if atoms.is_empty() { sym } else { "($sym ${std.text.join(atoms, " ")})" }
+    let result = v.define("c", app, sort_of(cd.ret))
+    if is_int(cd.ret) { v.facts.push(in_range(result, cd.ret)) }
+    let req_atom = v.define("r", req, "Bool")
+    if cd.post is .Some(e) {
+        let inner: Map<str, Val> = Map.new()
+        inner.insert(e.binder.clone(), Val { term: result.clone(), ty: cd.ret.clone() })
+        let saved = v.record
+        v.record = false
+        let st2 = top_state([arg_env.clone(), inner])
+        let post = v.eval(p, e.contract.expr, mut st2, "bool")?
+        v.record = saved
+        v.facts.push(mk_implies(req_atom, post.term))
+    }
+    v.calls.push(CallRec { callee: ci, args: atoms, result: result.clone(), req: req_atom })
+    Val { term: result, ty: cd.ret.clone() }
+}
+
+// ---- solving -------------------------------------------------------------------------------
+
+priv fn FnVerifier.query_atoms(v: FnVerifier) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for prm in v.params { out.push(prm.term.clone()) }
+    for c in v.calls {
+        for a in c.args { out.push(a.clone()) }
+        out.push(c.result.clone())
+        out.push(c.req.clone())
+    }
+    out.push("true")
+    out
+}
+
+priv fn FnVerifier.script(v: FnVerifier, k: u64, mut out: str) {
+    out.push("(push 1)\n")
+    for d in v.decls {
+        out.push(d)
+        out.push("\n")
+    }
+    for f in v.facts { out.push("(assert $f)\n") }
+    let atoms = std.text.join(v.query_atoms(), " ")
+    for j in 0..v.obligations.len() {
+        let ob = v.obligations[j]
+        if ob.missing { continue }
+        out.push("(push 1)\n")
+        if ob.assume_pre { for pf in v.pre_facts { if pf != "true" { out.push("(assert $pf)\n") } } }
+        if ob.guard != "true" { out.push("(assert ${ob.guard})\n") }
+        out.push("(assert ${mk_not(ob.cond)})\n")
+        out.push("(echo \"@ob:$k:$j\")\n(check-sat)\n(get-value ($atoms))\n(pop 1)\n")
+    }
+    out.push("(pop 1)\n")
+}
+
+priv fn parse_marker(text: str) -> (u64, u64) {
+    // "@ob:K:J"
+    let parts = text.split(":")
+    if parts.len() != 3 { return (std.u64.MAX, std.u64.MAX) }
+    let k = std.num.parse_u64(parts[1]) catch { _ => std.u64.MAX }
+    let j = std.num.parse_u64(parts[2]) catch { _ => std.u64.MAX }
+    (k, j)
+}
+
+priv fn FnVerifier.apply_model(mut v: FnVerifier, p: Program, j: u64, model: Map<str, IVal>) {
+    let ob = v.obligations[j].clone()
+    for prm in v.params {
+        let x = model.lookup(prm.term) ?? IVal.Int { v: std.bigint.BigInt.zero() }
+        ob.inputs.push(x.clone())
+        ob.counterexample.push(Pair { key: prm.name.clone(), value: x.show() })
+    }
+    let seen: Vec<str> = Vec.new()
+    for c in v.calls {
+        let req = model.lookup(c.req) ?? IVal.Bool { v: false }
+        // A call whose `requires` fails would trap; its result means nothing.
+        if !(req is .Bool { v: true }) { continue }
+        let shown: Vec<str> = Vec.new()
+        for a in c.args { shown.push((model.lookup(a) ?? IVal.Unit).show()) }
+        let key = "${p.defs[c.callee].name}(${std.text.join(shown, ", ")})"
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        ob.counterexample.push(Pair { key, value: (model.lookup(c.result) ?? IVal.Unit).show() })
+    }
+    v.obligations[j] = ob
+}
+
+/// Prove every obligation of every verifier with one Z3 run.
+pub fn solve(p: Program, mut vs: Vec<FnVerifier>, timeout_ms: u64, mut scratch: Scratch) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let script = "(set-option :produce-models true)\n(set-option :timeout $timeout_ms)\n"
+    let pending = false
+    for k in 0..vs.len() {
+        for ob in mut vs[k].obligations { if ob.missing { ob.status = "refuted" } else { pending = true } }
+        vs[k].script(k, mut script)
+    }
+    let errors: Vec<str> = Vec.new()
+    if !pending { return errors }
+    let out = run_z3(mut scratch, script)?
+    let items = parse_sexps(out)
+    let k = std.u64.MAX
+    let j = std.u64.MAX
+    let idx = 0u64
+    loop {
+        if idx >= items.len() { break }
+        let it = items[idx].clone()
+        let a = it.atom()
+        if a.starts_with("@ob:") {
+            let kj = parse_marker(a)
+            k = kj.0
+            j = kj.1
+        } else if a == "sat" || a == "unsat" || a == "unknown" || a == "timeout" {
+            if k < vs.len() && j < vs[k].obligations.len() {
+                vs[k].obligations[j].status = if a == "unsat" { "proved" } else if a == "sat" { "refuted" } else { "unknown" }
+            }
+        } else if it is .List { items: pairs } {
+            if pairs.len() > 0 && pairs[0].atom() == "error" {
+                let msg = it.render()
+                if !msg.contains("model is not available") { errors.push(msg) }
+            } else if k < vs.len() && j < vs[k].obligations.len() && vs[k].obligations[j].status == "refuted" {
+                let model: Map<str, IVal> = Map.new()
+                for pr in pairs {
+                    if pr is .List { items: kv } {
+                        if kv.len() == 2 { model.insert(kv[0].render(), model_value(kv[1])) }
+                    }
+                }
+                vs[k].apply_model(p, j, model)
+            }
+        }
+        idx = idx + 1
+    }
+    for vk in mut vs { for ob in mut vk.obligations { if ob.status == "pending" { ob.status = "unknown" } } }
+    errors
+}
+
+/// Verify every definition of the given modules.
+pub fn verify(p: Program, timeout_ms: u64) -> Vec<DefResult> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let results: Vec<DefResult> = Vec.new()
+    let vs: Vec<FnVerifier> = Vec.new()
+    let slots: Vec<u64> = Vec.new()
+    for di in 0..p.defs.len() {
+        let d = p.defs[di]
+        let callees = p.callees(di)
+        if d.trusted is .Some(reason) {
+            results.push(DefResult { di, verdict: "trusted", obligations: Vec.new(), reason: reason.clone(), callees })
+            continue
+        }
+        if d.unsupported is .Some(reason) {
+            results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: reason.clone(), callees })
+            continue
+        }
+        let fv = FnVerifier.new(p, di)
+        let built = try { fv.build(p)? } catch {
+            ModelError { message } => {
+                results.push(DefResult { di, verdict: "unsupported", obligations: Vec.new(), reason: message.clone(), callees })
+                continue
+            }
+        }
+        slots.push(results.len())
+        results.push(DefResult { di, verdict: "pending", obligations: Vec.new(), reason: "", callees })
+        vs.push(fv)
+    }
+    let scratch = Scratch.open()?
+    let errors = try { solve(p, mut vs, timeout_ms, mut scratch)? } catch {
+        ToolError { message } => {
+            scratch.close()
+            fail ToolError { message: message.clone() }
+        }
+    }
+    scratch.close()
+    for k in 0..vs.len() {
+        let obs = vs[k].obligations.clone()
+        let real = false
+        let refuted = false
+        let unknown = false
+        for ob in obs {
+            if ob.status == "refuted" {
+                refuted = true
+                if !ob.missing { real = true }
+            }
+            if ob.status == "unknown" { unknown = true }
+        }
+        let verdict = if real { "refuted" } else if refuted { "unproved" } else if unknown { "unknown" } else { "proved" }
+        let slot = slots[k]
+        results[slot].verdict = verdict
+        results[slot].obligations = obs
+        if unknown && !errors.is_empty() { results[slot].reason = "the solver reported: ${errors[0]}" }
+    }
+    results
+}

@@ -1,0 +1,188 @@
+// Syntax tree for the provable subset of Blood.
+namespace bloodproof
+
+pub enum Expr {
+    IntLit { line: u64, col: u64, value: std.bigint.BigInt, suffix: str }
+    BoolLit { line: u64, col: u64, value: bool }
+    /// A bare or dotted name: a local, or a constant such as `std.u64.MAX`.
+    Name { line: u64, col: u64, path: Vec<str> }
+    Unary { line: u64, col: u64, op: str, operand: Expr }
+    Binary { line: u64, col: u64, op: str, left: Expr, right: Expr }
+    /// `else if` is kept as an `else` block whose only content is the inner `if`.
+    If { line: u64, col: u64, cond: Expr, then: Block, else_: Option<Block> }
+    /// `f(args)` or `ns.f(args)`; `x.to_u64()` also parses here and is
+    /// resolved as a method call when `x` is a local.
+    Call { line: u64, col: u64, path: Vec<str>, args: Vec<Expr> }
+    Method { line: u64, col: u64, receiver: Expr, name: str, args: Vec<Expr> }
+}
+
+pub struct Block {
+    line: u64
+    col: u64
+    stmts: Vec<Stmt>
+    tail: Option<Expr>
+}
+
+pub enum Stmt {
+    /// `ty` is empty when the `let` has no annotation.
+    Let { line: u64, col: u64, name: str, ty: str, value: Expr }
+    Assign { line: u64, col: u64, name: str, value: Expr }
+    Assert { line: u64, col: u64, cond: Expr }
+    Return { line: u64, col: u64, value: Option<Expr> }
+    ExprStmt { line: u64, col: u64, expr: Expr }
+}
+
+pub struct Contract {
+    expr: Expr
+    text: str
+}
+
+pub struct Ensures {
+    binder: str
+    contract: Contract
+}
+
+pub struct Param {
+    name: str
+    ty: str
+}
+
+/// Every top-level definition that must carry a proof.
+pub struct Def {
+    name: str
+    qualname: str
+    ns: str
+    file: str
+    line: u64
+    /// `fn`, or the Blood keyword of an item outside the subset.
+    kind: str
+    /// The whole item, with its doc comments and attributes.
+    item_tokens: Vec<Token>
+    /// The signature and the proof annotations.
+    contract_tokens: Vec<Token>
+    /// The reason given in `/// proof: trusted <reason>`.
+    trusted: Option<str>
+    /// Why BloodProof cannot model it.
+    unsupported: Option<str>
+    // Only for functions whose signature is inside the subset:
+    params: Vec<Param>
+    ret: str
+    pre: Option<Contract>
+    post: Option<Ensures>
+    measure: Option<Contract>
+    body: Option<Block>
+    /// `@overflow(wrap)`
+    wrap: bool
+    unsupported_signature: Option<str>
+}
+
+pub struct Module {
+    file: str
+    defs: Vec<Def>
+}
+
+pub fn Expr.line(e: Expr) -> u64 {
+    match e {
+        .IntLit { line, .. } => line,
+        .BoolLit { line, .. } => line,
+        .Name { line, .. } => line,
+        .Unary { line, .. } => line,
+        .Binary { line, .. } => line,
+        .If { line, .. } => line,
+        .Call { line, .. } => line,
+        .Method { line, .. } => line,
+    }
+}
+
+pub fn Expr.col(e: Expr) -> u64 {
+    match e {
+        .IntLit { col, .. } => col,
+        .BoolLit { col, .. } => col,
+        .Name { col, .. } => col,
+        .Unary { col, .. } => col,
+        .Binary { col, .. } => col,
+        .If { col, .. } => col,
+        .Call { col, .. } => col,
+        .Method { col, .. } => col,
+    }
+}
+
+pub fn Stmt.line(s: Stmt) -> u64 {
+    match s {
+        .Let { line, .. } => line,
+        .Assign { line, .. } => line,
+        .Assert { line, .. } => line,
+        .Return { line, .. } => line,
+        .ExprStmt { line, .. } => line,
+    }
+}
+
+pub fn Stmt.col(s: Stmt) -> u64 {
+    match s {
+        .Let { col, .. } => col,
+        .Assign { col, .. } => col,
+        .Assert { col, .. } => col,
+        .Return { col, .. } => col,
+        .ExprStmt { col, .. } => col,
+    }
+}
+
+/// An integer literal with no type suffix.
+pub fn is_untyped(e: Expr) -> bool {
+    if e is .IntLit { suffix, .. } { suffix.is_empty() } else { false }
+}
+
+// ---- integer types ----------------------------------------------------------
+
+pub fn is_int(ty: str) -> bool {
+    ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
+}
+
+pub fn is_scalar(ty: str) -> bool { is_int(ty) || ty == "bool" }
+
+pub fn is_signed(ty: str) -> bool { ty.byte(0) == 105u8 }
+
+pub fn bits(ty: str) -> u64 {
+    if ty == "u8" || ty == "i8" { 8u64 } else if ty == "u16" || ty == "i16" { 16u64 } else if ty == "u32" || ty == "i32" { 32u64 } else { 64u64 }
+}
+
+/// `2^n` as decimal text, for n in 7, 8, 15, 16, 31, 32, 63, 64.
+pub fn pow2_text(n: u64) -> str {
+    match n {
+        7 => "128",
+        8 => "256",
+        15 => "32768",
+        16 => "65536",
+        31 => "2147483648",
+        32 => "4294967296",
+        63 => "9223372036854775808",
+        _ => "18446744073709551616",
+    }
+}
+
+/// The smallest value of an integer type, as decimal text.
+pub fn lo_text(ty: str) -> str {
+    if is_signed(ty) { "-${pow2_text(bits(ty) - 1)}" } else { "0" }
+}
+
+/// The largest value of an integer type, as decimal text.
+pub fn hi_text(ty: str) -> str {
+    match ty {
+        "u8" => "255",
+        "u16" => "65535",
+        "u32" => "4294967295",
+        "u64" => "18446744073709551615",
+        "i8" => "127",
+        "i16" => "32767",
+        "i32" => "2147483647",
+        _ => "9223372036854775807",
+    }
+}
+
+pub fn big(text: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse(text) catch { _ => std.bigint.BigInt.zero() }
+}
+
+pub fn lo_of(ty: str) -> std.bigint.BigInt { big(lo_text(ty)) }
+
+pub fn hi_of(ty: str) -> std.bigint.BigInt { big(hi_text(ty)) }

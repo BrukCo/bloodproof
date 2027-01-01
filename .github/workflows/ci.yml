@@ -5,12 +5,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Ubuntu 26.04 ships OpenSSL 3.5 (ML-DSA), Z3 and Clang 21.
+    container: ubuntu:26.04
     steps:
+      - name: Install Z3, OpenSSL and Clang
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git clang lld z3 openssl
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync
-      - run: uv run pytest -q
-      # The proof gate: the certified example must still check.
-      - run: uv run bloodproof check examples/ledger.blood --cert examples/ledger.cert.json --trust examples/ledger.pub.pem
+      - name: Install Blood (SHA-256 pinned)
+        run: |
+          sh scripts/install-blood.sh /opt/blood
+          echo /opt/blood >> "$GITHUB_PATH"
+      - run: blood --version && z3 --version && openssl version
+      - run: blood build bloodproof.main -o bin/bloodproof
+      - run: blood test
+      # The proof gate: the certified example must still check, signed by the committed key.
+      - run: bin/bloodproof check examples/ledger.blood --cert examples/ledger.cert.json --trust examples/ledger.pub.pem
       # The teaching examples must keep being refused.
-      - run: "! uv run bloodproof prove examples/requires_gap.blood examples/traps.blood examples/termination.blood --no-replay"
+      - run: "! bin/bloodproof prove examples/requires_gap.blood examples/traps.blood examples/termination.blood --no-replay"

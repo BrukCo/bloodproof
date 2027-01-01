@@ -9,7 +9,7 @@ A verifier and build gate for the [Blood](https://github.com/anomalyco/blood) pr
 [![CI](https://github.com/BrukCo/bloodproof/actions/workflows/ci.yml/badge.svg)](https://github.com/BrukCo/bloodproof/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](#read-this-first)
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+![Written in Blood 0.0.30](https://img.shields.io/badge/written%20in-Blood%200.0.30-b30000.svg)
 ![Signatures: ML-DSA-65](https://img.shields.io/badge/signatures-ML--DSA--65-6f42c1.svg)
 
 </div>
@@ -59,23 +59,32 @@ BloodProof proves each function for **every possible input**, not only the ones 
 
 ## 🚀 Try it in 2 minutes
 
-**You need:** Python 3.11+ and [uv](https://docs.astral.sh/uv/). You don't need Blood installed.
+BloodProof is written in Blood itself. **You need:**
+
+- **Blood 0.0.30.** `scripts/install-blood.sh` downloads it and checks the release's SHA-256 (Linux arm64/x86_64, macOS arm64).
+- **[Z3](https://github.com/Z3Prover/z3)**, the proof engine: `brew install z3` or `apt install z3`.
+- **OpenSSL 3.5 or newer**, for ML-DSA signatures and hashes: `brew install openssl` or `apt install openssl`.
 
 ```bash
 git clone https://github.com/BrukCo/bloodproof.git
 cd bloodproof
-uv sync
+sh scripts/install-blood.sh                      # installs to ~/.local/opt/blood-0.0.30
+export PATH="$HOME/.local/opt/blood-0.0.30:$PATH"
+blood build bloodproof.main -o bin/bloodproof
 ```
 
 Now run it on the examples:
 
 ```bash
-uv run bloodproof prove examples/ledger.blood        # ✅ every definition proved
-uv run bloodproof prove examples/requires_gap.blood  # ❌ refused, with counterexamples
-uv run bloodproof prove examples/traps.blood         # ❌ overflow, division by zero, silent wraps
+bin/bloodproof prove examples/ledger.blood        # ✅ every definition proved
+bin/bloodproof prove examples/requires_gap.blood  # ❌ refused, with counterexamples
+bin/bloodproof prove examples/traps.blood         # ❌ overflow, division by zero, silent wraps
 ```
 
-That's it. `prove` exits `0` when every definition has its proof and `1` when any is refused, so it drops straight into CI.
+That's it. `prove` exits `0` when every definition has its proof, `1` when any is refused, and `2` on a usage error or a missing tool, so it drops straight into CI.
+
+> [!TIP]
+> BloodProof finds `z3` and `openssl` on your `PATH`. Point it elsewhere with `BLOODPROOF_Z3=/path/to/z3` or `BLOODPROOF_OPENSSL=/path/to/openssl` (macOS ships LibreSSL as `/usr/bin/openssl`, which has no ML-DSA).
 
 ---
 
@@ -94,13 +103,13 @@ fn discount(price: u64, percent: u64) -> u64 {
 **2. Ask BloodProof about it:**
 
 ```bash
-uv run bloodproof prove discount.blood
+bin/bloodproof prove discount.blood
 ```
 
 ```
   ✗ shop.discount  REFUTED     1 of 2 obligation(s) proved
       refuted overflow: `*` stays within u64  (discount.blood:4:11)
-        counterexample: price = 18446744073709551615, percent = 18446744073709551615
+        counterexample: price = 18446744073709551615, percent = 18446744073709551614
         replay: confirmed: integer_overflow in shop.discount: ... does not fit u64
 ```
 
@@ -225,13 +234,13 @@ Certificates are signed with **ML-DSA-65** (FIPS 204), the NIST post-quantum sig
 ```bash
 # once: create a key pair (keep signing.key secret, commit signing.pub.pem)
 export BLOODPROOF_KEY_PASSPHRASE='choose-a-strong-passphrase'
-uv run bloodproof keygen signing.key signing.pub.pem
+bin/bloodproof keygen signing.key signing.pub.pem
 
 # after a review: certify and sign
-uv run bloodproof certify src/*.blood -o bloodproof.cert.json --sign signing.key
+bin/bloodproof certify src/*.blood -o bloodproof.cert.json --sign signing.key
 
 # in CI: re-prove, compare, and verify the signature
-uv run bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem
+bin/bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem
 ```
 
 ```
@@ -241,13 +250,23 @@ uv run bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.
 Every definition has its proof, and the certificate matches.
 ```
 
-BloodProof uses the well-tested [`cryptography`](https://cryptography.io) package (backed by OpenSSL) and implements no cryptography itself. Fingerprints are SHA-512 (or SHA3-512). The details are in [docs/DESIGN.md](docs/DESIGN.md#certificates-and-hashing).
+BloodProof implements no cryptography itself: every hash, key and signature comes from the `openssl` command (3.5 or newer). Fingerprints are SHA-512 (or SHA3-512), keys are stored encrypted with AES-256 when `BLOODPROOF_KEY_PASSPHRASE` is set, and signatures are bound to the context string `bloodproof-certificate/1`. The details are in [docs/DESIGN.md](docs/DESIGN.md#certificates-and-hashing).
 
 ### Use it in GitHub Actions
 
 ```yaml
-- uses: astral-sh/setup-uv@v5
-- run: uvx --from git+https://github.com/BrukCo/bloodproof bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04          # ships z3 and OpenSSL 3.5
+    steps:
+      - run: apt-get update && apt-get install -y ca-certificates curl git clang lld z3 openssl
+      - uses: actions/checkout@v4
+      - run: |
+          git clone --depth 1 https://github.com/BrukCo/bloodproof /tmp/bloodproof
+          sh /tmp/bloodproof/scripts/install-blood.sh /opt/blood
+          cd /tmp/bloodproof && /opt/blood/blood build bloodproof.main -o /usr/local/bin/bloodproof
+      - run: bloodproof check src/*.blood --cert bloodproof.cert.json --trust signing.pub.pem
 ```
 
 ---
@@ -287,7 +306,8 @@ Be clear-eyed about where a "proved" verdict comes from:
 
 - **The Blood compiler and runtime.** BloodProof proves your *source code*. It does not check the machine code Blood produces (Rattle does; BloodProof doesn't).
 - **Its own model of Blood's semantics.** Trapping arithmetic, truncating division and wrapping conversions were checked against Blood 0.0.28 and 0.0.30, but the model may be incomplete or go stale as Blood evolves.
-- **The Z3 solver**, as the proof engine.
+- **The Z3 solver**, as the proof engine, and **OpenSSL** for every hash and signature.
+- **The Blood compiler that builds BloodProof itself.** BloodProof is written in Blood, so a compiler bug could affect the verifier too.
 - **Everything marked `trusted`.** It is listed in every report.
 
 The test suite gives evidence, not proof, that BloodProof itself is sound. It runs every proved function on thousands of edge-case inputs and requires that none of them fails. That is another reason to treat this as an experiment.
@@ -299,7 +319,7 @@ The test suite gives evidence, not proof, that BloodProof itself is sound. It ru
 <details>
 <summary><b>Do I need Blood installed?</b></summary>
 
-No. BloodProof reads `.blood` files by itself. You only need Blood (or the Docker image) to run `scripts/blood-check.sh` or to build your program.
+Only to build BloodProof, which is itself a Blood program. Once built, `bin/bloodproof` is a standalone binary: it reads `.blood` files with its own parser and needs only `z3` and `openssl` at run time.
 </details>
 
 <details>
@@ -331,14 +351,16 @@ The MIT licence allows it, but **please don't rely on it for anything important*
 ## 🗂️ Project layout
 
 ```
-src/bloodproof/   lexer, parser, verifier (vcgen), interpreter, certificates, ML-DSA signing, CLI
+package.blood     the Blood package: entry point, capabilities, toolchain pin
+src/              lexer, parser, verifier (vcgen, smt), interpreter, report,
+                  certificates, openssl (ML-DSA and hashes), CLI
+src/*_tests.blood verdicts, one test per rule, certificates, signing, soundness checks
 examples/         four example programs + a signed certificate and its public key
-tests/            verdicts, one test per rule, certificates, signing, soundness checks
-scripts/          blood-check.sh: run the examples on the real Blood compiler
+scripts/          install-blood.sh (pinned Blood toolchain), blood-check.sh (examples on the real compiler)
 docs/DESIGN.md    semantics, soundness argument, crypto choices, limits
 ```
 
-Run the tests with `uv run pytest`.
+Run the tests with `blood test`.
 
 ## 🙏 Background
 

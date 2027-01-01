@@ -1,0 +1,262 @@
+// Tokenizer for Blood source.
+//
+// It lexes every Blood file, not only the subset that BloodProof can prove, so
+// that definitions outside the subset can still be skipped cleanly and
+// reported. `///` doc comments are kept as tokens because proof annotations
+// live in them; `//` comments are dropped.
+namespace bloodproof
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Ident, Int, Float, Str, Op, Doc, Eof }
+
+/// The name used for a token kind in certificates and messages.
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Ident => "ident",
+        .Int => "int",
+        .Float => "float",
+        .Str => "str",
+        .Op => "op",
+        .Doc => "doc",
+        .Eof => "eof",
+    }
+}
+
+pub struct Token {
+    kind: Kind
+    text: str
+    line: u64
+    col: u64
+    /// A line break separates this token from the previous one.
+    nl_before: bool
+}
+
+pub struct LexError {
+    message: str
+    line: u64
+    col: u64
+}
+
+// Longest first, so that `..=` wins over `..` and `==` over `=`.
+priv fn operators() -> Vec<str> {
+    [
+        "..=", "<<=", ">>=",
+        "=>", "->", "==", "!=", "<=", ">=", "&&", "||", "..", "??", "<<", ">>",
+        "+=", "-=", "*=", "/=", "%=",
+        "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "{", "}", "[", "]",
+        ",", ":", ".", "@", "?", "|", "&", "^", "$", ";", "#", "'", "~",
+    ]
+}
+
+priv fn number_suffixes() -> Vec<str> {
+    ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"]
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 }
+
+pub fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) || b == 95u8 }
+
+/// Does `pat` occur in `src` at byte offset `i`?
+pub fn text_at(src: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > src.len() { return false }
+    for k in 0..pat.len() {
+        if src.byte(i + k) != pat.byte(k) { return false }
+    }
+    true
+}
+
+/// Offset of the next `pat` at or after `from`, or `src.len()` when there is none.
+pub fn find_at(src: str, from: u64, pat: str) -> u64 {
+    loop (i: u64 = from) {
+        if i + pat.len() > src.len() { break src.len() }
+        if text_at(src, i, pat) { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn count_newlines(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() { if s.byte(i) == 10u8 { n = n + 1 } }
+    n
+}
+
+priv fn after_newline(s: str) -> u64 {
+    // Length of the text after the last newline.
+    loop (i: u64 = s.len()) {
+        if i == 0 { break s.len() }
+        if s.byte(i - 1) == 10u8 { break s.len() - i }
+        continue(i - 1)
+    }
+}
+
+priv fn push_tok(mut out: Vec<Token>, kind: Kind, text: str, line: u64, col: u64, mut nl: bool) {
+    out.push(Token { kind, text: text.clone(), line, col, nl_before: nl })
+    nl = false
+}
+
+pub fn lex(src: str) -> Vec<Token> fails { LexError } { lex_from(src, 1u64, 1u64)? }
+
+pub fn lex_from(src: str, line0: u64, col0: u64) -> Vec<Token> fails { LexError } {
+    let out: Vec<Token> = Vec.new()
+    let ops = operators()
+    let suffixes = number_suffixes()
+    let n = src.len()
+    let i = 0u64
+    let line = line0
+    let col = col0
+    let nl = true
+    loop {
+        if i >= n { break }
+        let ch = src.byte(i)
+        if ch == 10u8 {
+            i = i + 1
+            line = line + 1
+            col = 1
+            nl = true
+            continue
+        }
+        if ch == 32u8 || ch == 9u8 || ch == 13u8 {
+            i = i + 1
+            col = col + 1
+            continue
+        }
+        if text_at(src, i, "//") {
+            let end = find_at(src, i, "\n")
+            if text_at(src, i, "///") && !text_at(src, i, "////") {
+                let text = src[i + 3..end].clone()
+                let shown = if text_at(text, 0u64, " ") { text[1..text.len()].clone() } else { text }
+                push_tok(mut out, .Doc, shown, line, col, mut nl)
+            }
+            col = col + (end - i)
+            i = end
+            continue
+        }
+        if text_at(src, i, "r#\"") || text_at(src, i, "r\"") {
+            let hashes = if src.byte(i + 1) == 35u8 { 1u64 } else { 0u64 }
+            let close = if hashes == 1 { "\"#" } else { "\"" }
+            let start = i + 2 + hashes
+            let end = find_at(src, start, close)
+            if end >= n { fail LexError { message: "unterminated raw string", line, col } }
+            let text = src[i..end + close.len()].clone()
+            push_tok(mut out, .Str, text.clone(), line, col, mut nl)
+            let lines = count_newlines(text)
+            line = line + lines
+            col = if lines > 0 { after_newline(text) + 1 } else { col + text.len() }
+            i = end + close.len()
+            continue
+        }
+        if ch == 34u8 {
+            let j = loop (j: u64 = i + 1) {
+                if j >= n { break j }
+                if src.byte(j) == 34u8 { break j }
+                continue(if src.byte(j) == 92u8 { j + 2 } else { j + 1 })
+            }
+            if j >= n { fail LexError { message: "unterminated string", line, col } }
+            let text = src[i..j + 1].clone()
+            push_tok(mut out, .Str, text.clone(), line, col, mut nl)
+            let lines = count_newlines(text)
+            line = line + lines
+            col = if lines > 0 { after_newline(text) + 1 } else { col + text.len() }
+            i = j + 1
+            continue
+        }
+        if is_digit(ch) {
+            let j = i
+            let hex = text_at(src, i, "0x") || text_at(src, i, "0X")
+            if hex {
+                j = j + 2
+                loop {
+                    if !(j < n && is_hex(src.byte(j))) { break }
+                    j = j + 1
+                }
+            } else if text_at(src, i, "0b") || text_at(src, i, "0B") {
+                j = j + 2
+                loop {
+                    if !(j < n && (src.byte(j) == 48u8 || src.byte(j) == 49u8 || src.byte(j) == 95u8)) { break }
+                    j = j + 1
+                }
+            } else {
+                loop {
+                    if !(j < n && (is_digit(src.byte(j)) || src.byte(j) == 95u8)) { break }
+                    j = j + 1
+                }
+            }
+            let kind = Kind.Int
+            // A float has digits after the dot; `0..n` is a range, not a float.
+            if j + 1 < n && src.byte(j) == 46u8 && is_digit(src.byte(j + 1)) && !hex {
+                j = j + 1
+                loop {
+                    if !(j < n && (is_digit(src.byte(j)) || src.byte(j) == 95u8)) { break }
+                    j = j + 1
+                }
+                kind = .Float
+            }
+            for s in suffixes {
+                let e = j + s.len()
+                if text_at(src, j, s) && !(e < n && is_alnum(src.byte(e))) {
+                    if s.byte(0) == 102u8 { kind = .Float }
+                    j = e
+                    break
+                }
+            }
+            push_tok(mut out, kind, src[i..j].clone(), line, col, mut nl)
+            col = col + (j - i)
+            i = j
+            continue
+        }
+        if is_alpha(ch) {
+            let j = loop (j: u64 = i) {
+                if j < n && is_alnum(src.byte(j)) { continue(j + 1) }
+                break j
+            }
+            push_tok(mut out, .Ident, src[i..j].clone(), line, col, mut nl)
+            col = col + (j - i)
+            i = j
+            continue
+        }
+        let matched = false
+        for op in ops {
+            if text_at(src, i, op) {
+                push_tok(mut out, .Op, op.clone(), line, col, mut nl)
+                i = i + op.len()
+                col = col + op.len()
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            let shown = if ch < 128u8 { src[i..i + 1].clone() } else { "non-ASCII byte" }
+            fail LexError { message: "unexpected character `$shown`", line, col }
+        }
+    }
+    out.push(Token { kind: .Eof, text: "", line, col, nl_before: true })
+    out
+}
+
+priv fn is_op(t: Token, text: str) -> bool { t.kind == Kind.Op && t.text == text }
+
+priv fn keyword_before_paren(text: str) -> bool {
+    text == "if" || text == "else" || text == "return" || text == "requires" || text == "ensures" || text == "let" || text == "in" || text == "assert"
+}
+
+/// Rebuild readable source text from a token run (for messages).
+pub fn render(tokens: [Token]) -> str {
+    let out = ""
+    for k in 0..tokens.len() {
+        let tok = tokens[k]
+        if k > 0 {
+            let prev = tokens[k - 1]
+            let tight_before = is_op(tok, ")") || is_op(tok, ",") || is_op(tok, ".") || is_op(tok, "]")
+            // A call's `(` hugs its name; a grouping `(` after an operator does not.
+            let call_paren = is_op(tok, "(") && ((prev.kind == Kind.Ident && !keyword_before_paren(prev.text)) || is_op(prev, ")"))
+            let tight_after = is_op(prev, "(") || is_op(prev, ".") || is_op(prev, "!") || is_op(prev, "[")
+            if !(tight_before || call_paren || tight_after) { out.push(" ") }
+        }
+        out.push(tok.text)
+    }
+    out
+}
