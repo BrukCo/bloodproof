@@ -18,7 +18,7 @@ namespace bloodproof
 
 pub fn tool_version() -> str { "0.1.0" }
 
-pub fn model_revision() -> str { "blood-0.0.30/3" }
+pub fn model_revision() -> str { "blood-0.0.30/4" }
 
 /// The files that make up the model, relative to the repository root.
 pub fn model_files() -> Vec<str> {
@@ -26,7 +26,7 @@ pub fn model_files() -> Vec<str> {
 }
 
 /// The digest of `model_preimage` over `model_files()` at `model_revision()`.
-pub fn model_pin() -> str { "sha512:4def0bfed4fc22316f26a512da8e0a973e7a56beaa907f863cf5b2a325354f05fe41a7d1f36fb3c6f828303f09d92b30bcabf4bca33551cb0f6f8822a7342f78" }
+pub fn model_pin() -> str { "sha512:5d0647f647020bf0069d46340bba37cc64ab8f8dc93ce694b9559534f3ea39c7e91c897d00856a34cce2f98713dbc61da268d98d22588da37f1b75a4a64c5ec2" }
 
 /// What the pin covers: each model file's name, then its lines with blank lines
 /// and whole-line comments dropped and surrounding whitespace trimmed, so that

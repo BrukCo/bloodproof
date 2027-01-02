@@ -246,3 +246,26 @@ test "wrap_value is two's complement" {
     std.test.assert_eq("u64", "${wrap_value(big("-1"), "u64")}", "18446744073709551615")
     std.test.assert_eq("i64", "${wrap_value(big("9223372036854775808"), "i64")}", "-9223372036854775808")
 }
+
+test "a callee's ensures says nothing about arguments outside their type" {
+    provide { std.sys.Host } {
+        let id = "namespace t\nfn id(n: u32) -> u32 ensures { r => r == n } { n }\n"
+        let same_path = prove_text("${id}fn f(x: u32) -> u32 ensures { r => true } { id(x - 10) }\n")
+        assert same_path.verdict("t.f") == "refuted"
+        let other_path = prove_text("${id}fn f(x: u32) -> u32 ensures { r => true } { if x >= 10 { id(x - 10) } else { x - 5 } }\n")
+        assert other_path.verdict("t.f") == "refuted"
+        let guarded = prove_text("${id}fn f(x: u32) -> u32 ensures { r => r <= x } { if x >= 10 { id(x - 10) } else { x } }\n")
+        assert guarded.verdict("t.f") == "proved"
+    }
+}
+
+test "a recursive call cannot prove its own termination" {
+    provide { std.sys.Host } {
+        let spins = prove_text("namespace t\n/// proof: decreases n\nfn f(n: u64) -> u64 ensures { r => false } { f(n) }\n")
+        assert spins.verdict("t.f") == "refuted"
+        let unreached = prove_text("namespace t\n/// proof: decreases n\nfn f(n: u64) -> u64 ensures { r => false } { if n < 0 { f(n) } else { 7 } }\n")
+        assert unreached.verdict("t.f") == "refuted"
+        let ends = prove_text("namespace t\n/// proof: decreases n\nfn f(n: u64) -> u64 ensures { r => r == 0 } { if n > 0 { f(n - 1) } else { 0 } }\n")
+        assert ends.verdict("t.f") == "proved"
+    }
+}

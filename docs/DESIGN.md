@@ -55,7 +55,11 @@ Each function is verified on its own. A call `f(args)` contributes:
 
 1. the obligation `requires_f(args)` on the current path;
 2. a fresh result `f(args)`, an **uninterpreted function** application, so equal calls give equal results;
-3. the facts `range(f(args))` and `requires_f(args) ⇒ ensures_f(args, f(args))`.
+3. the facts `range(f(args))` and `happens_f(args) ⇒ ensures_f(args, f(args))`, where `happens_f(args)` says that the call can happen at all: every argument is in its type's range, `requires_f(args)` holds and, in a recursion, the measure went down.
+
+`happens_f` matters because facts carry no path condition. Without the range, `if x >= 10 { id(x - 10) } else { x - 5 }` would give `id(x - 10) == x - 10 >= 0`, so `x >= 10` in the other branch too, and its overflow would be "proved". Without the measure, `ensures { r => false }` on a recursive function would prove itself.
+
+An obligation uses only the facts recorded before it. What is known after a loop rests on the invariant's obligations and on the loop ending, so it must not help to prove them.
 
 The facts are sound because, once every claim is proved, every claimed function terminates without trapping on inputs that satisfy its `requires`, and returns a value that satisfies its `ensures`. This is why a single refused definition refuses the program: the proofs of its callers assume its contract. It is also why claim rule 4 exists. A callee of a claimed function is itself claimed, so no proof ever rests on an unclaimed definition. Trusted definitions are the stated exception: their callers' proofs assume them.
 
@@ -73,7 +77,7 @@ This proves that recursion ends. It does not prove that it fits on the stack: bl
 
 A loop is verified with an invariant, as in Dafny or Why3, but written in plain Blood: the `assert`s that open the loop body. For `for i in a..b` (and `a..=b`), BloodProof:
 
-1. evaluates `a` and `b` once, and proves the invariant on entry, with `i = a` (when the range is not empty);
+1. evaluates `a` and `b` once, and proves the invariant on entry, with `i = a` (even when the range is empty, since it is also what is known after the loop);
 2. gives every variable the body assigns a fresh value within its type's range, and `i` a fresh value between `a` and the range's end, then assumes the invariant. This stands for an arbitrary pass;
 3. runs the body once symbolically with `i` below the end, checks every obligation in it, and proves the invariant again with `i + 1`;
 4. continues after the loop from a fresh state in which the counter is at the end and the invariant holds.
