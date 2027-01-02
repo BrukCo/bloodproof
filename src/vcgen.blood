@@ -60,6 +60,10 @@ pub struct Obligation {
     guard: str
     cond: str
     assume_pre: bool
+    /// How many facts and calls came before it. It may use only those: a later
+    /// fact can rest on this very obligation.
+    facts: u64
+    calls: u64
     /// Refuted because an annotation is missing.
     missing: bool
     /// proved | refuted | unknown | pending
@@ -662,6 +666,8 @@ priv fn FnVerifier.oblige(mut v: FnVerifier, kind: str, message: str, line: u64,
             guard: guard.clone(),
             cond: cond.clone(),
             assume_pre: v.assume_pre,
+            facts: v.facts.len(),
+            calls: v.calls.len(),
             missing,
             status: "pending",
             counterexample: Vec.new(),
@@ -1057,16 +1063,6 @@ priv fn FnVerifier.exec_while(mut v: FnVerifier, p: Program, line: u64, col: u64
     let _ = v.exec_block(p, body, mut it, "")?
     let next = it.clone()
     v.oblige("invariant", "loop invariant (the leading `assert`s) holds after each pass", line, col, it.active(), v.holds(p, inv, mut next)?, false)
-    // After the loop: the invariant, and the condition is false.
-    let exit = v.havoc(body, st)
-    let xs = exit.clone()
-    let inv_exit = v.holds(p, inv, mut xs)?
-    let xc = exit.clone()
-    let saved = v.record
-    v.record = false
-    let stop = v.eval(p, cond, mut xc, "bool")?
-    v.record = saved
-    v.facts.push(mk_implies(at_head, mk_and(inv_exit, mk_not(stop.term))))
     if measure is .Some(m) {
         let ms = it.clone()
         let saved = v.record
@@ -1077,6 +1073,16 @@ priv fn FnVerifier.exec_while(mut v: FnVerifier, p: Program, line: u64, col: u64
     } else {
         v.oblige("termination", "`while` loop ends: add `// proof: decreases <expr>` on the line before it", line, col, it.active(), "false", true)
     }
+    // After the loop: the invariant, and the condition is false.
+    let exit = v.havoc(body, st)
+    let xs = exit.clone()
+    let inv_exit = v.holds(p, inv, mut xs)?
+    let xc = exit.clone()
+    let saved = v.record
+    v.record = false
+    let stop = v.eval(p, cond, mut xc, "bool")?
+    v.record = saved
+    v.facts.push(mk_implies(at_head, mk_and(inv_exit, mk_not(stop.term))))
     st.scopes = exit.scopes.clone()
 }
 
@@ -1272,6 +1278,9 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
     }
     let atoms: Vec<str> = Vec.new()
     let arg_env: Map<str, Val> = Map.new()
+    // The callee's contract speaks only of calls that can happen: arguments in
+    // their types' ranges, `requires` true and, in a recursion, a smaller measure.
+    let happens = "true"
     for k in 0..args.len() {
         let prm = cd.params[k]
         let x = v.eval(p, args[k], mut st, prm.ty)?
@@ -1280,28 +1289,31 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
         }
         let a = v.define("a", x.term, sort_of(prm.ty))
         atoms.push(a.clone())
+        if is_int(prm.ty) { happens = mk_and(happens, in_range(a, prm.ty)) }
         arg_env.insert(prm.name.clone(), Val { term: a, ty: prm.ty.clone() })
     }
 
-    let req = "true"
     if cd.pre is .Some(c) {
         let saved = v.record
         v.record = false
         let st2 = top_state([arg_env.clone()])
         let rv = v.eval(p, c.expr, mut st2, "bool")?
         v.record = saved
-        req = rv.term
-        v.oblige("precondition", "`${cd.qualname}` requires ${c.text}", line, col, st.active(), req, false)
+        v.oblige("precondition", "`${cd.qualname}` requires ${c.text}", line, col, st.active(), rv.term, false)
+        happens = mk_and(happens, rv.term)
     }
 
-    if v.record && p.recursive_with(v.di, ci) {
+    if p.recursive_with(v.di, ci) {
         if v.measure is .Some(m0) {
             if cd.measure is .Some(cm) {
+                let saved = v.record
                 v.record = false
                 let st2 = top_state([arg_env.clone()])
                 let mv = v.eval(p, cm.expr, mut st2, "")?
-                v.record = true
-                v.oblige("termination", "recursive call to `${cd.qualname}` decreases `${cm.text}` and keeps it >= 0", line, col, st.active(), "(and (>= ${mv.term} 0) (< ${mv.term} $m0))", false)
+                v.record = saved
+                let smaller = "(and (>= ${mv.term} 0) (< ${mv.term} $m0))"
+                v.oblige("termination", "recursive call to `${cd.qualname}` decreases `${cm.text}` and keeps it >= 0", line, col, st.active(), smaller, false)
+                happens = mk_and(happens, smaller)
             } else {
                 v.oblige("termination", "recursive call to `${cd.qualname}` ends: add `/// proof: decreases <expr>` to `${cd.name}`", line, col, st.active(), "false", true)
             }
@@ -1333,7 +1345,7 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
     let app = if atoms.is_empty() { sym } else { "($sym ${std.text.join(atoms, " ")})" }
     let result = v.define("c", app, sort_of(cd.ret))
     if is_int(cd.ret) { v.facts.push(in_range(result, cd.ret)) }
-    let req_atom = v.define("r", req, "Bool")
+    let can = v.define("r", happens, "Bool")
     if cd.post is .Some(e) {
         let inner: Map<str, Val> = Map.new()
         inner.insert(e.binder.clone(), Val { term: result.clone(), ty: cd.ret.clone() })
@@ -1343,10 +1355,10 @@ priv fn FnVerifier.call(mut v: FnVerifier, p: Program, line: u64, col: u64, path
         let post = v.eval(p, e.contract.expr, mut st2, "bool")?
         v.record = saved
         // A call that fails promises nothing.
-        let returned = if failed.is_empty() { req_atom.clone() } else { mk_and(req_atom, mk_not(failed)) }
+        let returned = if failed.is_empty() { can.clone() } else { mk_and(can, mk_not(failed)) }
         v.facts.push(mk_implies(returned, post.term))
     }
-    v.calls.push(CallRec { callee: ci, args: atoms, result: result.clone(), req: req_atom })
+    v.calls.push(CallRec { callee: ci, args: atoms, result: result.clone(), req: can })
     Val { term: result, ty: cd.ret.clone() }
 }
 
@@ -1370,11 +1382,13 @@ priv fn FnVerifier.script(v: FnVerifier, k: u64, mut out: str) {
         out.push(d)
         out.push("\n")
     }
-    for f in v.facts { out.push("(assert $f)\n") }
     let atoms = std.text.join(v.query_atoms(), " ")
+    let told = 0u64
     for j in 0..v.obligations.len() {
         let ob = v.obligations[j]
         if ob.missing { continue }
+        for i in told..ob.facts { out.push("(assert ${v.facts[i]})\n") }
+        told = ob.facts
         out.push("(push 1)\n")
         if ob.assume_pre { for pf in v.pre_facts { if pf != "true" { out.push("(assert $pf)\n") } } }
         if ob.guard != "true" { out.push("(assert ${ob.guard})\n") }
@@ -1401,9 +1415,9 @@ priv fn FnVerifier.apply_model(mut v: FnVerifier, p: Program, j: u64, model: Map
         ob.counterexample.push(Pair { key: prm.name.clone(), value: x.show() })
     }
     let seen: Vec<str> = Vec.new()
-    for c in v.calls {
+    for c in v.calls[0..ob.calls] {
         let req = model.lookup(c.req) ?? IVal.Bool { v: false }
-        // A call whose `requires` fails would trap; its result means nothing.
+        // A call that cannot happen would trap; its result means nothing.
         if !(req is .Bool { v: true }) { continue }
         let shown: Vec<str> = Vec.new()
         for a in c.args { shown.push((model.lookup(a) ?? IVal.Unit).show()) }

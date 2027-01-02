@@ -174,3 +174,19 @@ test "lexer: string interpolation may hold strings and braces" {
         assert ok
     }
 }
+
+test "what holds after a loop cannot prove the loop" {
+    provide { std.sys.Host } {
+        // The invariant breaks on the sixth pass; `i < 5` at the end would imply `n < 5`.
+        let pass = "namespace t\nfn f(n: u64) -> u64 BOUND ensures { r => r < 5 } {\n    let i = 0u64\n    for k in 0..n {\n        assert i == k && i < 5\n        i = i + 1\n    }\n    i\n}\n"
+        assert prove_text(pass.replace("BOUND", "")).verdict("t.f") == "refuted"
+        assert prove_text(pass.replace("BOUND", "requires n < 5")).verdict("t.f") == "proved"
+        // The invariant is about a parameter and is false on entry.
+        let entry = "namespace t\nfn f(a: u64) -> u64 BOUND ensures { r => true } {\n    for k in 0u64..3 {\n        assert a >= 10\n    }\n    a - 10\n}\n"
+        assert prove_text(entry.replace("BOUND", "")).verdict("t.f") == "refuted"
+        assert prove_text(entry.replace("BOUND", "requires a >= 10")).verdict("t.f") == "proved"
+        // `true` is false after the loop, which would prove anything, the measure included.
+        let spins = prove_text("namespace t\nfn f(a: u64, b: u64) -> u64 ensures { r => r == 7 } {\n    // proof: decreases 0u64\n    while true {\n    }\n    a / b\n}\n")
+        assert spins.verdict("t.f") == "refuted"
+    }
+}

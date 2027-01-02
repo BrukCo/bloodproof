@@ -342,7 +342,7 @@ A passing CI run can mean several things. BloodProof keeps each in its own layer
 | 🔬 **Model against compiler** | a toolchain and its flags: does compiled code do what the model says? | when the toolchain changes | a standalone differential record |
 | 🧾 **Receipt** | one run: binds the others by digest | every run | `--receipt run.json` |
 
-Underneath them all is the **verifier identity**: the BloodProof version, the executable's digest, Z3, OpenSSL and the **model revision** (`blood-0.0.30/3`). A test pins the revision to the model's source code, so the recorded revision names exactly one model.
+Underneath them all is the **verifier identity**: the BloodProof version, the executable's digest, Z3, OpenSSL and the **model revision** (`blood-0.0.30/4`). A test pins the revision to the model's source code, so the recorded revision names exactly one model.
 
 A receipt's claims are its records' own claims, and it cannot be issued from a record that didn't pass:
 
